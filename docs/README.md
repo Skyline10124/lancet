@@ -28,7 +28,7 @@
 - [ADR 0001](adr/0001-lancet-protocol.md)（accepted）：以 `lancet-protocol` 定义外部上下文节点协议（连接、零重放、五态结局与回执）。
 - [ADR 0002](adr/0002-lancet-node-api-tools-and-act.md)（accepted）：`lancet-node` 以 Starlark 编排、API 工具、宿主资源与写时复制提供 `act`（部分已被 [ADR 0003](adr/0003-direct-workspace-and-per-call-sandbox.md) 取代）。
 - [ADR 0003](adr/0003-direct-workspace-and-per-call-sandbox.md)（accepted）：取消影子工作区、发布与路径规则，可写目录直接写宿主，执行环境按调用新建并在结束时整组终止。
-- [ADR 0004](adr/0004-protocol-and-act-move-to-lattice.md)（proposed）：协议移入 lattice 的 `lattice-cxp`（CXP 2），`act` 移到 LATTICE；`lancet-node` 直接提供操作并报告技能索引，新增 MCP 适配节点 `lancet-mcp`；切换前 `main` 保持 v1。
+- [ADR 0004](adr/0004-protocol-and-act-move-to-lattice.md)（proposed）：协议移入 lattice 的 `lattice-cxp`（CXP 2），`act` 移到 LATTICE；`lancet-node` 直接提供操作并报告技能索引，不接入 MCP；切换前 `main` 保持 v1。
 
 ## 参考资料
 
