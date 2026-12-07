@@ -30,6 +30,7 @@ status: proposed
 - 2026-12-04：暂不合并两个仓库（“暂时不动”）。
 - 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。
 - 2026-12-07：每个工作目录下 `.agents/skills/` 中的技能自动进入技能索引，不另设信任规则（“可以，接受”）。
+- 2026-12-07：每个操作作用于恰好一个句柄；节点在 LATTICE 中只用挂载名一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
 
 `act` 移到 LATTICE、本仓库只保留 CXP 节点以及切换顺序，在 2026-12-03 至 12-04 的逐题问答中经维护者确认，记在 lattice ADR 0016（提议中）。
 
@@ -48,12 +49,13 @@ status: proposed
 - 删除 `lancet-protocol` 与 `lancet-tool-decl`。`lancet-node` 以 git 依赖使用 lattice 的 `lattice-cxp`，固定到 lattice 的某个提交；升级协议时显式改这个提交。
 - CXP 的规则由 lattice 的 CXP 合同与 lattice ADR 0016 规定。本仓库删除协议合同，节点合同改为链接 lattice。
 - `lancet-node` 只支持 CXP 版本 `2`，不兼容 v1 的调用方。
+- 节点配置删除 `[node] display_name`：CXP v2 的 `hello_ok` 只报告身份 `node_id`，节点在 LATTICE 中的名字是 `nodes.toml` 给出的挂载名（lattice ADR 0016 第 2 节）。
 - 取消 [ADR 0001 第 1 节](0001-lancet-protocol.md#1-定位与-lancet-protocol-边界)经独立桥接进程接入第三方 MCP 服务器的计划：CXP 不兼容 MCP，也不做 MCP 的适配（lattice ADR 0016 第 10 节）。
 
 ### 2. `act` 移到 LATTICE，节点直接提供操作
 
 - 删除 `lancet-act`、节点内的 `act` 运行时与解释器组件的构建、`.pyi` 说明的渲染、脚本的检查与诊断，以及 `act` 的结局映射。解释器的规则移入 lattice 的 `act` 合同。
-- 每个 API 工具函数是一个操作：接收者是它的首个 `borrow` 句柄参数，方法名是函数名，WIT 名称中的连字符写作下划线；其余参数与返回类型按声明转为 CXP 的类型。`ReadDir` 的方法照旧同时列在 `WriteDir` 上；接受 `ReadDir` 的句柄参数，在声明中接受这两种种类。
+- 每个 API 工具函数是一个操作，作用于它唯一的 `borrow` 句柄参数：声明加载核对每个函数恰好有一个句柄参数。方法名是函数名，WIT 名称中的连字符写作下划线；其余参数与返回类型按声明转为 CXP 的类型，其中没有句柄。`ReadDir` 的操作同时以 `WriteDir` 声明。
 
 `describe_ok` 的内容：
 
@@ -116,7 +118,7 @@ status: proposed
 | --- | --- |
 | `crates/lancet-protocol`、`crates/lancet-tool-decl`、`crates/lancet-act` | 删除 |
 | `lancet-node` | 改用 `lattice-cxp`；删除 `act` 运行时、解释器组件的构建与 `.pyi` 渲染；操作级的 `describe` 与 `execute`；按操作的调用记录；返回窗口；技能索引 |
-| 测试 | 删除解释器与 `act` 的测试；新增操作级受理与技能索引的测试 |
+| 测试 | 删除解释器与 `act` 的测试；新增操作级受理与技能索引的测试；工具探针夹具删去带两个句柄参数的 `write-first` 及其分发场景，新增声明加载拒绝多句柄函数的测试 |
 
 ### 文档
 
@@ -128,7 +130,7 @@ status: proposed
 
 | ADR | 关系 |
 | --- | --- |
-| [ADR 0001](0001-lancet-protocol.md) | 部分取代：第 1 节的 `lancet-protocol` 边界与第 6 节的接回边界由本 ADR 与 lattice ADR 0016 取代，第 1 节经桥接进程接入 MCP 服务器的计划取消，节点不再收到会话与轮次标识；第 2 至 5 节的规则随协议移入 lattice，在 CXP v2 中按 lattice ADR 0016 第 1 节修改；否决以 MCP 为主协议的决定保留 |
-| [ADR 0002](0002-lancet-node-api-tools-and-act.md) | 部分取代：第 2 节的“对外唯一工具是 `act`”与第 3 节的 Starlark 编排移到 LATTICE，第 4 节中解释器组件的部分删除；API 工具与宿主资源不变，节点配置增加第 3 节的 `skills` 键 |
+| [ADR 0001](0001-lancet-protocol.md) | 部分取代：第 1 节的 `lancet-protocol` 边界与第 6 节的接回边界由本 ADR 与 lattice ADR 0016 取代，第 1 节经桥接进程接入 MCP 服务器的计划取消，节点不再收到会话与轮次标识，也不再报告 `display_name`；第 2 至 5 节的规则随协议移入 lattice，在 CXP v2 中按 lattice ADR 0016 第 1 节修改；否决以 MCP 为主协议的决定保留 |
+| [ADR 0002](0002-lancet-node-api-tools-and-act.md) | 部分取代：第 2 节的“对外唯一工具是 `act`”与第 3 节的 Starlark 编排移到 LATTICE，第 4 节中解释器组件的部分删除；API 工具限定为恰好一个句柄参数，宿主资源不变，节点配置增加第 3 节的 `skills` 键 |
 | [ADR 0003](0003-direct-workspace-and-per-call-sandbox.md) | 不变 |
 | lattice ADR 0016 | 本 ADR 是它在本仓库一侧的决定 |
