@@ -67,7 +67,7 @@ status: proposed
 - 一次 `execute` 执行一个操作，沿用现有的分发规则：用实参实例化 κ 并核对授权，实例化工具组件、只注入本次调用的句柄，在内存上限与截止中断下运行，记录并核对 ε。
 - 操作的错误以 `Failed(ToolError)` 返回，API 工具返回的错误字符串作为 `message`；错误码由节点合同规定。
 - 调用记录以 `call_id` 为键。受理时保存的 `writes_possible` 改由这次调用的 effect 模板推出：以实参实例化的模板非空的调用，在节点重启后结算为 `Indeterminate`；模板为空的调用没有 effect，结算为 `Failed(InternalError)`。一次 `execute` 只执行一个操作，模板比 v1 按授予的句柄推出更准。
-- 回执与回执摘要去掉 `steps`。
+- 回执与回执摘要去掉 `steps`。CXP v2 删除了 `labels`（lattice ADR 0016 第 1 节），调用记录与回执不再保存它。
 - 单次返回窗口改为每次 `execute` 的 `output_limit`，它至多是 CXP v2 的 `MAX_OUTPUT_LIMIT`。成功值超出时该次调用为 Failed，错误提示改用 `proc.pipe` 过滤后再返回。
 - 句柄名只需是合法的 Starlark 标识符，不再与 `act` 的内置名称比较，因为句柄在挂载对象之下；保留名 `lancet_act_entry__` 删除。
 - 工具实例的 128 MiB 内存上限与截止中断不变；解释器的内存上限随解释器移到 LATTICE。
@@ -128,7 +128,7 @@ status: proposed
 
 | ADR | 关系 |
 | --- | --- |
-| [ADR 0001](0001-lancet-protocol.md) | 部分取代：第 1 节的 `lancet-protocol` 边界与第 6 节的接回边界由本 ADR 与 lattice ADR 0016 取代，第 1 节经桥接进程接入 MCP 服务器的计划取消；第 2 至 5 节的规则随协议移入 lattice，在 CXP v2 中按 lattice ADR 0016 第 1 节修改；否决以 MCP 为主协议的决定保留 |
+| [ADR 0001](0001-lancet-protocol.md) | 部分取代：第 1 节的 `lancet-protocol` 边界与第 6 节的接回边界由本 ADR 与 lattice ADR 0016 取代，第 1 节经桥接进程接入 MCP 服务器的计划取消，节点不再收到会话与轮次标识；第 2 至 5 节的规则随协议移入 lattice，在 CXP v2 中按 lattice ADR 0016 第 1 节修改；否决以 MCP 为主协议的决定保留 |
 | [ADR 0002](0002-lancet-node-api-tools-and-act.md) | 部分取代：第 2 节的“对外唯一工具是 `act`”与第 3 节的 Starlark 编排移到 LATTICE，第 4 节中解释器组件的部分删除；API 工具与宿主资源不变，节点配置增加第 3 节的 `skills` 键 |
 | [ADR 0003](0003-direct-workspace-and-per-call-sandbox.md) | 不变 |
 | lattice ADR 0016 | 本 ADR 是它在本仓库一侧的决定 |
