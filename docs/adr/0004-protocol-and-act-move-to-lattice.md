@@ -29,6 +29,7 @@ status: proposed
 - 2026-12-03：把 lancet-protocol 移入 lattice，演进为接入 Agent Skills 的上下文交换协议（context exchange protocol，下称 CXP）。
 - 2026-12-04：暂不合并两个仓库（“暂时不动”）。
 - 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。
+- 2026-12-07：每个工作目录下 `.agents/skills/` 中的技能自动进入技能索引，不另设信任规则（“可以，接受”）。
 
 `act` 移到 LATTICE、本仓库只保留 CXP 节点以及切换顺序，在 2026-12-03 至 12-04 的逐题问答中经维护者确认，记在 lattice ADR 0016（提议中）。
 
