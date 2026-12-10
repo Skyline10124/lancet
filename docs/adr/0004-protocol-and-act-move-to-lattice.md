@@ -30,7 +30,8 @@ status: proposed
 - 2026-12-04：暂不合并两个仓库（“暂时不动”）。
 - 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。
 - 2026-12-07：每个工作目录下 `.agents/skills/` 中的技能自动进入技能索引，不另设信任规则（“可以，接受”）。
-- 2026-12-07：每个操作作用于恰好一个句柄；节点在 LATTICE 中只用挂载名一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
+- 2026-12-07：每个操作作用于恰好一个句柄；节点在 LATTICE 中只用一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
+- 2026-12-10：节点与会话解耦：会话在会话设置中保存要用的节点名，CXP 节点监听 `~/.lattice/nodes/<名字>.sock`，名字只在套接字的文件名里定义一次（“节点是节点，会话是会话”；lattice ADR 0016 第 2 节）。
 
 `act` 移到 LATTICE、本仓库只保留 CXP 节点以及切换顺序，在 2026-12-03 至 12-04 的逐题问答中经维护者确认，记在 lattice ADR 0016（提议中）。
 
@@ -49,7 +50,8 @@ status: proposed
 - 删除 `lancet-protocol` 与 `lancet-tool-decl`。`lancet-node` 以 git 依赖使用 lattice 的 `lattice-cxp`，固定到 lattice 的某个提交；升级协议时显式改这个提交。
 - CXP 的规则由 lattice 的 CXP 合同与 lattice ADR 0016 规定。本仓库删除协议合同，节点合同改为链接 lattice。
 - `lancet-node` 只支持 CXP 版本 `2`，不兼容 v1 的调用方。
-- 节点配置删除 `[node] display_name`：CXP v2 的 `hello_ok` 只报告身份 `node_id`，节点在 LATTICE 中的名字是 `nodes.toml` 给出的挂载名（lattice ADR 0016 第 2 节）。
+- 节点配置删除 `[node] display_name`，增加 `[node] name`：CXP v2 的 `hello_ok` 只报告身份 `node_id`，节点在 LATTICE 中的名字就是 `name`，也是套接字的文件名。`name` 的写法由 `lattice-cxp` 的解析函数检查（lattice ADR 0016 第 2 节）。
+- 套接字由 `<state_dir>/node.sock` 改为 `~/.lattice/nodes/<name>.sock`，路径由 `lattice-cxp` 的函数给出（`~` 是节点进程的 `HOME`）；`state_dir` 继续保存 `node_id`、调用账本与执行环境的私有目录，它的独占锁不变。节点以 `0700` 创建 `nodes/`；同名节点同一时间只能运行一个：绑定前先对 `nodes/<name>.lock` 取独占锁，取不到时报错退出，取到后删除同名的旧套接字再绑定。
 - 取消 [ADR 0001 第 1 节](0001-lancet-protocol.md#1-定位与-lancet-protocol-边界)经独立桥接进程接入第三方 MCP 服务器的计划：CXP 不兼容 MCP，也不做 MCP 的适配（lattice ADR 0016 第 10 节）。
 
 ### 2. `act` 移到 LATTICE，节点直接提供操作
@@ -71,7 +73,7 @@ status: proposed
 - 调用记录以 `call_id` 为键。受理时保存的 `writes_possible` 改由这次调用的 effect 模板推出：以实参实例化的模板非空的调用，在节点重启后结算为 `Indeterminate`；模板为空的调用没有 effect，结算为 `Failed(InternalError)`。一次 `execute` 只执行一个操作，模板比 v1 按授予的句柄推出更准。
 - 回执与回执摘要去掉 `steps`。CXP v2 删除了 `labels`（lattice ADR 0016 第 1 节），调用记录与回执不再保存它。
 - 单次返回窗口改为每次 `execute` 的 `output_limit`，它至多是 CXP v2 的 `MAX_OUTPUT_LIMIT`。成功值超出时该次调用为 Failed，错误提示改用 `proc.pipe` 过滤后再返回。
-- 句柄名只需是合法的 Starlark 标识符，不再与 `act` 的内置名称比较，因为句柄在挂载对象之下；保留名 `lancet_act_entry__` 删除。
+- 句柄名只需是合法的 Starlark 标识符，不再与 `act` 的内置名称比较，因为句柄在节点对象之下；保留名 `lancet_act_entry__` 删除。
 - 工具实例的 128 MiB 内存上限与截止中断不变；解释器的内存上限随解释器移到 LATTICE。
 
 ### 3. 技能
@@ -96,6 +98,8 @@ status: proposed
 | 概念 | 状态持有者 | 规则执行者 | 只使用结果的组件 |
 | --- | --- | --- | --- |
 | CXP 线格式 | lattice 的 `lattice-cxp` | `lattice-cxp` | `lancet-node` |
+| 节点名与套接字路径 | 节点配置的 `[node] name` | lattice 的 `lattice-cxp`：名字的解析与路径函数 | `lancet-node`、LATTICE 的 CXP 网关 |
+| 同名节点的唯一性 | `nodes/<name>.lock` 上的独占锁 | 节点：启动时取锁，取不到则退出 | 无 |
 | 操作声明 | API 工具组件的 WIT 声明 | 声明加载：推出操作、类型与 effect 模板 | `describe`、LATTICE |
 | 调用记录与回执 | 节点状态目录的 `calls/` | 节点 | LATTICE（对账） |
 | 技能索引 | 技能目录中的 `SKILL.md` | 节点：扫描与 frontmatter 校验 | LATTICE |
@@ -117,13 +121,14 @@ status: proposed
 | 位置 | 变化 |
 | --- | --- |
 | `crates/lancet-protocol`、`crates/lancet-tool-decl`、`crates/lancet-act` | 删除 |
-| `lancet-node` | 改用 `lattice-cxp`；删除 `act` 运行时、解释器组件的构建与 `.pyi` 渲染；操作级的 `describe` 与 `execute`；按操作的调用记录；返回窗口；技能索引 |
+| `lancet-node` | 改用 `lattice-cxp`；监听 `~/.lattice/nodes/<name>.sock` 并取 `<name>.lock`，配置增加 `name`；删除 `act` 运行时、解释器组件的构建与 `.pyi` 渲染；操作级的 `describe` 与 `execute`；按操作的调用记录；返回窗口；技能索引 |
 | 测试 | 删除解释器与 `act` 的测试；新增操作级受理与技能索引的测试；工具探针夹具删去带两个句柄参数的 `write-first` 及其分发场景，新增声明加载拒绝多句柄函数的测试 |
 
 ### 文档
 
 - 删除 `docs/architecture/lancet-protocol.md`（规则迁入 lattice 的 CXP 合同）与 `docs/architecture/lancet-node/act.md`（规则迁入 lattice 的 `act` 合同）。
 - 改写 `lancet-node` 合同的 README、`tools.md` 与 `config.md`，以及术语表：删除 `act` 与协议的词条，改为链接 lattice 的术语表。
+- `config.md`：`[node]` 删除 `display_name`、增加 `name`；节点状态目录表删去 `node.sock`，套接字的位置与启动规则改为链接 lattice 的 CXP 合同。
 - 根 README 与文档索引改写为“本仓库提供 CXP 节点”。
 
 ### 与其他 ADR 的关系
