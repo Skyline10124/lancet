@@ -6,6 +6,8 @@ status: accepted
 
 > **部分取代说明**：本 ADR 已部分被 [ADR 0003](0003-direct-workspace-and-per-call-sandbox.md) 取代——整节取代第 6 节（影子工作区、待定改动与发布）；取代第 5 节中 `hidden` 与 `regenerable` 的部分，以及第 1 至 4 节、第 7 节里与影子、待定改动、发布相关的条款。现行规则以合同与 ADR 0003 为准。
 
+> **部分取代说明**：本 ADR 已部分被 [ADR 0004](0004-protocol-and-act-move-to-lattice.md) 取代——第 2 节的“对外唯一工具是 `act`”与第 3 节的 Starlark 编排移到 LATTICE，第 4 节中解释器组件的部分删除；API 工具限定为恰好一个句柄参数，宿主资源不变，节点配置增加 ADR 0004 第 3 节的 `skills` 键。
+
 ## 背景
 
 ### 来源

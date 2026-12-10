@@ -4,6 +4,8 @@ status: accepted
 
 # ADR 0001：以 `lancet-protocol` 定义外部上下文节点协议
 
+> **部分取代说明**：本 ADR 已部分被 [ADR 0004](0004-protocol-and-act-move-to-lattice.md) 取代——第 1 节的 `lancet-protocol` 边界与第 6 节的接回边界由 ADR 0004 与 lattice ADR 0016 取代；第 1 节经桥接进程接入 MCP 服务器的计划取消；节点不再收到会话与轮次标识，也不再报告 `display_name`；第 2 至 5 节的规则随协议移入 lattice，在 CXP v2 中按 lattice ADR 0016 第 1 节修改。否决以 MCP 为主协议的决定保留。
+
 ## 背景
 
 ### 来源
