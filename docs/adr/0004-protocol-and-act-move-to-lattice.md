@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR 0004：协议与 `act` 移入 LATTICE，`lancet-node` 直接提供操作
@@ -33,7 +33,7 @@ status: proposed
 - 2026-12-07：每个操作作用于恰好一个句柄；节点在 LATTICE 中只用一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
 - 2026-12-10：节点与会话解耦：会话在会话设置中保存要用的节点名，CXP 节点监听 `~/.lattice/nodes/<名字>.sock`，名字只在套接字的文件名里定义一次（“节点是节点，会话是会话”；lattice ADR 0016 第 2 节）。
 
-`act` 移到 LATTICE、本仓库只保留 CXP 节点以及切换顺序，在 2026-12-03 至 12-04 的逐题问答中经维护者确认，记在 lattice ADR 0016（提议中）。
+`act` 移到 LATTICE、本仓库只保留 CXP 节点以及切换顺序，在 2026-12-03 至 12-04 的逐题问答中经维护者确认，记在 lattice ADR 0016。
 
 ### 约束
 
