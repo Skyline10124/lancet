@@ -6,7 +6,7 @@
 use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,8 @@ use crate::{
 use anyhow::Context as _;
 use lancet_node::{dispatch::Dispatcher, read_dir::HostDir};
 use lattice_cxp::{
-    CXP_VERSION, Capabilities, CatalogDigest, DescribeOk, EnvironmentSummary, Frame, NodeName,
-    OpDecl, RecordDecl, Request, Response, SkillEntry, node_socket_path, read_frame, write_frame,
+    CXP_VERSION, Capabilities, DescribeOk, Frame, NodeName, Request, Response, node_socket_path,
+    read_frame, write_frame,
 };
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::Serialize;
@@ -147,7 +147,9 @@ fn dispatch_request(
         Request::Describe => write_reply(
             writer,
             frame.request_id,
-            Description::new(&shared.catalog, &skills::scan(&shared.skill_dirs)),
+            shared
+                .catalog
+                .response_with_skills(&skills::scan(&shared.skill_dirs)),
         ),
         Request::Cancel { call_id } => {
             shared.ledger.cancel(&call_id);
@@ -221,46 +223,4 @@ fn write_reply(writer: &Mutex<UnixStream>, request_id: u64, message: impl Serial
         },
     )
     .is_ok()
-}
-
-// 静态字段已在启动时校验。索引按原样交给网关，由网关拒绝超限配置。
-#[derive(Serialize)]
-#[serde(tag = "type", rename = "describe_ok")]
-struct Description<'a> {
-    catalog_digest: &'a CatalogDigest,
-    environment_summary: &'a EnvironmentSummary,
-    private_paths: &'a [PathBuf],
-    ops: &'a [OpDecl],
-    records: &'a [RecordDecl],
-    skills: &'a [SkillEntry],
-}
-
-impl<'a> Description<'a> {
-    fn new(base: &'a DescribeOk, skills: &'a [SkillEntry]) -> Self {
-        Self {
-            catalog_digest: base.catalog_digest(),
-            environment_summary: base.environment_summary(),
-            private_paths: base.private_paths(),
-            ops: base.ops(),
-            records: base.records(),
-            skills,
-        }
-    }
-}
-
-#[test]
-fn borrowed_description_matches_response() {
-    let base = DescribeOk::new(
-        CatalogDigest::from_sha256_bytes([0; 32]),
-        EnvironmentSummary::new(vec![], vec![]).unwrap(),
-        vec!["/state".into()],
-        vec![],
-        vec![],
-        vec![],
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(Description::new(&base, &[])).unwrap(),
-        serde_json::to_value(Response::DescribeOk(base.clone())).unwrap()
-    );
 }
