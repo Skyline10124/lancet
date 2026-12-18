@@ -370,6 +370,33 @@ impl lancet::host::handles::HostEgress for ToolStoreState {
     }
 }
 
+fn check_mount_grants(slots: &[HandleSlot]) -> anyhow::Result<()> {
+    for slot in slots {
+        let HandleSlot::ExecEnv(env) = slot else {
+            continue;
+        };
+        for mount in env.mounts() {
+            let required = if mount.writable {
+                HandleKind::WriteDir
+            } else {
+                HandleKind::ReadDir
+            };
+            if !slots
+                .get(mount.slot as usize)
+                .is_some_and(|s| s.name() == mount.dir.name() && required.accepts(s.handle_kind()))
+            {
+                anyhow::bail!(
+                    "执行环境 {} 挂载的工作目录 {} 在槽位 {} 未授予 {required:?} 权限",
+                    env.name(),
+                    mount.dir.name(),
+                    mount.slot
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Dispatcher {
     /// # Safety
     /// 组件必须由同一构建使用相同的引擎配置预编译。
@@ -377,6 +404,7 @@ impl Dispatcher {
         components: Vec<ComponentArtifact<'_>>,
         slots: Vec<HandleSlot>,
     ) -> anyhow::Result<Self> {
+        check_mount_grants(&slots)?;
         let engine = new_tool_engine()?;
         let mut linker = Linker::<ToolStoreState>::new(&engine);
         ToolHost::add_to_linker::<_, HasSelf<ToolStoreState>>(&mut linker, |state| state)
@@ -447,23 +475,6 @@ impl Dispatcher {
             .iter()
             .find(|t| t.decl.method == method && t.decl.handle_kind.accepts(slot.handle_kind()))
             .ok_or_else(|| format!("句柄 {handle} 不支持方法 {method}"))?;
-        if let HandleSlot::ExecEnv(env) = slot {
-            for mount in env.mounts() {
-                let required = if mount.writable {
-                    HandleKind::WriteDir
-                } else {
-                    HandleKind::ReadDir
-                };
-                if !self.slots.get(mount.slot as usize).is_some_and(|s| {
-                    s.name() == mount.dir.name() && required.accepts(s.handle_kind())
-                }) {
-                    return Err(format!(
-                        "执行环境 {handle} 挂载的工作目录 {} 未授予 {required:?} 权限",
-                        mount.dir.name()
-                    ));
-                }
-            }
-        }
         let obj = arguments.as_object().ok_or("arguments 必须是 JSON 对象")?;
         let decl = &tool.decl;
         if obj.len() != decl.params.len() {
@@ -798,16 +809,18 @@ mod tests {
             }],
         );
         // SAFETY: 测试使用本次构建的内嵌组件。
-        let mut dispatcher = unsafe {
+        let build = |slot| unsafe {
             Dispatcher::new(
                 crate::tools::embedded_artifacts(),
-                vec![HandleSlot::ReadDir(dir.clone()), HandleSlot::ExecEnv(env)],
+                vec![slot, HandleSlot::ExecEnv(env.clone())],
             )
-        }
-        .unwrap();
+        };
+        let err = build(HandleSlot::ReadDir(dir.clone()))
+            .err()
+            .expect("只读槽位不能授权可写挂载");
+        assert!(err.to_string().contains("work"), "{err}");
+        let dispatcher = build(HandleSlot::WriteDir(dir)).unwrap();
         let args = json!({"argv":["true"],"cwd":null,"check":null});
-        assert!(dispatcher.prepare_call("dev", "run", &args, 100).is_err());
-        dispatcher.slots[0] = HandleSlot::WriteDir(dir);
         let call = dispatcher.prepare_call("dev", "run", &args, 100).unwrap();
         assert_eq!(
             call.allowed,

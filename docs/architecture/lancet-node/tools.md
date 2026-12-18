@@ -17,7 +17,7 @@ status: active
 | `borrow<exec-env>` | `ExecEnv` | 已授予 `e`，每个挂载的槽位、目录名和读写模式均满足要求 | `Exec(e)` 和每个可写挂载的 `Write(d)` |
 | `borrow<egress>` | `Egress` | 已授予 `n` | `Emit(n)` |
 
-操作声明只列直接效果种类。执行环境的可写挂载在受理时按授权展开。网络出口资源注入由 [#9](https://github.com/Skyline10124/lancet/issues/9) 实现。
+分发器在构造时核对每个执行环境的挂载槽位、目录名和读写权限，任一不符则启动失败。构造后槽位与挂载关系固定。操作声明只列直接效果种类，受理时按已核对的可写挂载展开允许的效果。网络出口资源注入由 [#9](https://github.com/Skyline10124/lancet/issues/9) 实现。
 
 ## 声明加载
 
@@ -29,7 +29,7 @@ status: active
 
 ## 分发
 
-节点按 [CXP 受理规则](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#受理与结局)查重并比较目录摘要，然后核对 `output_limit`、句柄、方法与 κ。`arguments` 必须是键集合恰好等于形参名集合的对象，缺省的可选值也要传 `null`。节点在登记 `Pending` 前将参数一次转换为 WIT 值，核对整数范围、浮点有限性与 `f32` 范围。执行线程直接使用已准备的实参。
+节点按 [CXP 受理规则](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#受理与结局)查重并比较目录摘要，然后核对 `output_limit`、句柄是否已授权以及该句柄是否支持请求的方法。`arguments` 必须是键集合恰好等于形参名集合的对象，缺省的可选值也要传 `null`。节点在登记 `Pending` 前将参数一次转换为 WIT 值，核对整数范围、浮点有限性与 `f32` 范围。执行线程直接使用已准备的实参。
 
 成功值按 [CXP 值编码](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#值的-json-编码)返回。`Unit` 和 `Result { ok: null }` 成功时返回 `null`。记录保留所有字段，包括值为 `null` 的字段。紧凑 UTF-8 JSON 的长度等于 `output_limit` 时允许返回，超过时提示用 `proc.pipe` 先过滤。
 
@@ -90,4 +90,4 @@ status: active
 
 ## 验证
 
-运行 `cargo test -p lancet-node --test tool_declarations --test dispatch --test node` 检查组件声明、资源注入、隔离、返回窗口、实际效果与进程级调用。`cargo test -p lancet-node --lib --bin lancet-node` 核对挂载权限、效果越界、目录回复与账本恢复。
+运行 `cargo test -p lancet-node --test tool_declarations --test dispatch --test node` 检查组件声明、目录回复、资源注入、隔离、返回窗口、实际效果与进程级调用。`cargo test -p lancet-node --lib --bin lancet-node` 核对挂载权限、效果越界与账本恢复。
