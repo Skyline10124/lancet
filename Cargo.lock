@@ -856,7 +856,7 @@ dependencies = [
 [[package]]
 name = "lattice-cxp"
 version = "0.1.0"
-source = "git+https://github.com/Skyline10124/lattice.git?rev=05bd6d69b8ad6212be526cc3ae7afc815a1d0d5c#05bd6d69b8ad6212be526cc3ae7afc815a1d0d5c"
+source = "git+https://github.com/Skyline10124/lattice.git?rev=9b3dbbbdec42279c88e6fb2a925503ab09b4c07a#9b3dbbbdec42279c88e6fb2a925503ab09b4c07a"
 dependencies = [
  "serde",
  "serde_json",

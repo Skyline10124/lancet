@@ -214,7 +214,7 @@ fn describe(stream: &mut UnixStream, id: u64) -> DescribeOk {
 fn connect_ready(node: &NodeProcess) -> (UnixStream, CatalogDigest) {
     let mut stream = node.connect();
     let _ = hello(&mut stream, 1);
-    let digest = describe(&mut stream, 2).catalog_digest().clone();
+    let digest = describe(&mut stream, 2).catalog().digest().clone();
     (stream, digest)
 }
 
@@ -366,10 +366,11 @@ hosts = ["pypi.org"]
         hello.node_id
     );
 
-    let base = describe(&mut stream, 22);
-    let environment_summary = base.environment_summary();
+    let reply = describe(&mut stream, 22);
+    let catalog = reply.catalog();
+    let environment_summary = catalog.environment_summary();
     let handles = environment_summary.handles();
-    assert_eq!(base.private_paths(), [config_path, state_dir]);
+    assert_eq!(catalog.private_paths(), [config_path, state_dir]);
     assert_eq!(
         handles.iter().map(|h| h.path.as_ref()).collect::<Vec<_>>(),
         [
@@ -381,12 +382,12 @@ hosts = ["pypi.org"]
             None
         ]
     );
-    assert!(base.records().iter().map(|r| r.name.as_str()).eq([
+    assert!(catalog.records().iter().map(|r| r.name.as_str()).eq([
         "Entry",
         "SearchHit",
         "ProcOutput"
     ]));
-    let mut ops = base
+    let mut ops = catalog
         .ops()
         .iter()
         .map(|op| ((op.handle_kind.as_str(), op.method.as_str()), op))
@@ -556,7 +557,7 @@ access = "write"
         hello_a.capabilities.receipt_retention_ms, 2_592_000_000,
         "默认回执保留期应为 30 天"
     );
-    let digest_a = describe(&mut stream_a, 2).catalog_digest().clone();
+    let digest_a = describe(&mut stream_a, 2).catalog().digest().clone();
     drop(stream_a);
 
     // 节点 A 运行期间启动节点 B，应因状态目录独占锁失败退出。
@@ -588,7 +589,7 @@ access = "write"
     let node_c = NodeProcess::start(&config_path, &toml_content, &home);
     let mut stream_c = node_c.connect();
     let hello_c = hello(&mut stream_c, 1);
-    let digest_c = describe(&mut stream_c, 2).catalog_digest().clone();
+    let digest_c = describe(&mut stream_c, 2).catalog().digest().clone();
 
     assert_eq!(
         hello_c.node_id, hello_a.node_id,
@@ -650,28 +651,28 @@ hosts = ["pypi.org"]
     let node_a = NodeProcess::start_delegated(&config_path, &make_toml("crates"), &home, &[]);
     let mut stream_a = node_a.connect();
     let hello_a = hello(&mut stream_a, 1);
-    let base_a = describe(&mut stream_a, 2);
+    let catalog_a = describe(&mut stream_a, 2).catalog().clone();
     drop(stream_a);
     drop(node_a);
 
     let node_b = NodeProcess::start_delegated(&config_path, &make_toml("pypi"), &home, &[]);
     let mut stream_b = node_b.connect();
     let hello_b = hello(&mut stream_b, 1);
-    let base_b = describe(&mut stream_b, 2);
+    let catalog_b = describe(&mut stream_b, 2).catalog().clone();
 
     assert_eq!(
         hello_a.node_id, hello_b.node_id,
         "同状态目录重启后 node_id 应相同"
     );
     assert_eq!(
-        base_a.environment_summary(),
-        base_b.environment_summary(),
+        catalog_a.environment_summary(),
+        catalog_b.environment_summary(),
         "两者的 environment_summary 应一致"
     );
-    assert_eq!(base_a.ops(), base_b.ops());
+    assert_eq!(catalog_a.ops(), catalog_b.ops());
     assert_ne!(
-        base_a.catalog_digest(),
-        base_b.catalog_digest(),
+        catalog_a.digest(),
+        catalog_b.digest(),
         "env.egress 变化未出现在环境简述中，但必须改变 catalog_digest"
     );
 }
@@ -912,7 +913,7 @@ access = "write"
     let node_1 = NodeProcess::start(&cfg_1, &toml_1, &home);
     let mut s1 = node_1.connect();
     let _ = hello(&mut s1, 1);
-    let digest_1 = describe(&mut s1, 2).catalog_digest().clone();
+    let digest_1 = describe(&mut s1, 2).catalog().digest().clone();
     let write_resp = send_request(
         &mut s1,
         3,

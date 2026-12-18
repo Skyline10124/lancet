@@ -17,17 +17,16 @@ use crate::{
 use anyhow::Context as _;
 use lancet_node::{dispatch::Dispatcher, read_dir::HostDir};
 use lattice_cxp::{
-    CXP_VERSION, Capabilities, DescribeOk, Frame, NodeName, Request, Response, node_socket_path,
-    read_frame, write_frame,
+    CXP_VERSION, Capabilities, Catalog, DescribeOk, Frame, NodeName, Request, Response,
+    node_socket_path, read_frame, write_frame,
 };
 use rustix::fs::{FlockOperation, Mode, OFlags};
-use serde::Serialize;
 
 /// 连接线程共享的节点服务状态。
 pub struct NodeView {
     pub node_id: String,
     pub capabilities: Capabilities,
-    pub catalog: DescribeOk,
+    pub catalog: Catalog,
     pub skill_dirs: Vec<(HostDir, bool)>,
     pub dispatcher: Dispatcher,
     pub ledger: Ledger,
@@ -147,9 +146,10 @@ fn dispatch_request(
         Request::Describe => write_reply(
             writer,
             frame.request_id,
-            shared
-                .catalog
-                .response_with_skills(&skills::scan(&shared.skill_dirs)),
+            Response::DescribeOk(DescribeOk::new(
+                shared.catalog.clone(),
+                skills::scan(&shared.skill_dirs),
+            )),
         ),
         Request::Cancel { call_id } => {
             shared.ledger.cancel(&call_id);
@@ -174,16 +174,13 @@ fn dispatch_request(
                 handle,
                 method,
             };
-            match shared.ledger.admit_execute(
-                conn_id,
-                operation,
-                shared.catalog.catalog_digest(),
-                |op| {
+            match shared
+                .ledger
+                .admit_execute(conn_id, operation, shared.catalog.digest(), |op| {
                     shared
                         .dispatcher
                         .prepare_call(&op.handle, &op.method, &arguments, output_limit)
-                },
-            ) {
+                }) {
                 Ok(admitted) => {
                     let deadline = received_at + Duration::from_millis(remaining_ms);
                     let shared_bg = Arc::clone(shared);
@@ -213,7 +210,7 @@ fn dispatch_request(
     }
 }
 
-fn write_reply(writer: &Mutex<UnixStream>, request_id: u64, message: impl Serialize) -> bool {
+fn write_reply(writer: &Mutex<UnixStream>, request_id: u64, message: Response) -> bool {
     let mut guard = writer.lock().expect("套接字写锁不应中毒");
     write_frame(
         &mut *guard,

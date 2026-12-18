@@ -6,7 +6,7 @@ use super::{DirAccess, LoadedConfig};
 use anyhow::Context as _;
 use lancet_node::{decl::HandleKind, dispatch::ComponentArtifact};
 use lattice_cxp::{
-    DescribeOk, EnvironmentSummary, Handle, Mode, OpDecl, Seam, SeamDirection, SeamPolicy,
+    Catalog, EnvironmentSummary, Handle, Mode, OpDecl, Seam, SeamDirection, SeamPolicy,
     catalog_digest,
 };
 use serde_json::json;
@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn build(
     loaded: &LoadedConfig,
     artifacts: &[ComponentArtifact<'_>],
-) -> anyhow::Result<DescribeOk> {
+) -> anyhow::Result<Catalog> {
     let config = &loaded.config;
     let tools = artifacts.iter().flat_map(|a| &a.decls);
     let mut seen = BTreeSet::new();
@@ -139,6 +139,5 @@ pub fn build(
     let authorization = json!({"dir":config.dir,"env":config.env,"egress":config.egress});
     let digest = catalog_digest(&ops, &records, &summary, &authorization);
     let private_paths = vec![loaded.config_path.clone(), config.node.state_dir.clone()];
-    DescribeOk::new(digest, summary, private_paths, ops, records, Vec::new())
-        .context("构造节点目录失败")
+    Catalog::new(digest, summary, private_paths, ops, records).context("构造节点目录失败")
 }

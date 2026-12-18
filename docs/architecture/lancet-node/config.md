@@ -139,7 +139,7 @@ hosts = ["index.crates.io", "static.crates.io"]
 
 ## 环境简述与 `seam` 边集
 
-节点在启动时用 `DescribeOk::new` 校验静态目录。`private_paths` 依次列出配置文件和节点状态目录的真实路径。节点用[操作与记录声明](tools.md#声明加载)、环境简述和下表所列授权计算[目录摘要](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#目录与形状校验)。`skills` 开关和索引内容均不参与摘要。
+节点在启动时用 `Catalog::new` 构造并校验静态目录，不保存技能索引。`private_paths` 依次列出配置文件和节点状态目录的真实路径。节点用[操作与记录声明](tools.md#声明加载)、环境简述和下表所列授权计算[目录摘要](https://github.com/Skyline10124/lattice/blob/9b3dbbbdec42279c88e6fb2a925503ab09b4c07a/docs/architecture/cxp/protocol.md#目录与形状校验)。`skills` 开关和索引内容均不参与摘要。
 
 | 句柄条目的字段 | 取值 |
 | --- | --- |
@@ -194,7 +194,7 @@ for 每个网络出口 n:
 | `name` | 与子目录同名的字符串，含 1 至 64 个小写 ASCII 字母、数字或连字符 |
 | `description` | 去除首尾空白后非空的字符串，原值至多 1,024 个 Unicode 字符 |
 
-目录或文件缺失时跳过。目录列举、文件读取或解析失败时，节点向标准错误写明句柄、相对路径和原因，继续扫描。每项保留名称、描述、工作目录句柄名及相对该工作目录的文件路径。节点将完整索引随静态目录发出，网关按[目录上限](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#目录与形状校验)拒绝超限索引。
+目录或文件缺失时跳过。目录列举、文件读取或解析失败时，节点向标准错误写明句柄、相对路径和原因，继续扫描。每项保留名称、描述、工作目录句柄名及相对该工作目录的文件路径。节点用共享的静态目录和本次完整索引构造 `DescribeOk`，网关在解码时按[目录上限](https://github.com/Skyline10124/lattice/blob/9b3dbbbdec42279c88e6fb2a925503ab09b4c07a/docs/architecture/cxp/protocol.md#目录与形状校验)拒绝超限索引。
 
 ## 保证
 
