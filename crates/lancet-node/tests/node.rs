@@ -7,24 +7,45 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lattice_cxp::*;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lancet-node");
+const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 // 引用 lancet-init 确保 `cargo test -p lancet-node --test node` 一并构建同目录垫片。
 const _INIT_BIN: &str = env!("CARGO_BIN_EXE_lancet-init");
 
 fn temp_env() -> (TempDir, PathBuf) {
+    temp_env_in("/tmp")
+}
+
+fn temp_env_in(parent: &str) -> (TempDir, PathBuf) {
     let root = tempfile::Builder::new()
         .prefix("ln-")
-        .tempdir_in("/tmp")
-        .expect("在 /tmp 创建临时目录失败");
+        .tempdir_in(parent)
+        .expect("创建临时目录失败");
     let home = root.path().join("home");
     std::fs::create_dir(&home).expect("创建 home 失败");
     (root, home)
+}
+
+fn delegated() -> Command {
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(["--user", "--scope", "-p", "Delegate=yes", "--quiet", "--"]);
+    cmd
+}
+
+fn spawn_node(cmd: &mut Command, config_path: &Path, toml_content: &str, home: &Path) -> Child {
+    std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
+    cmd.arg(config_path)
+        .env("HOME", home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 lancet-node 子进程失败")
 }
 
 struct NodeProcess {
@@ -39,52 +60,20 @@ impl NodeProcess {
         home: &Path,
         extra_envs: &[(&str, &str)],
     ) -> Self {
-        std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
-        let mut cmd = Command::new("systemd-run");
-        cmd.args([
-            "--user",
-            "--scope",
-            "-p",
-            "Delegate=yes",
-            "--quiet",
-            "--",
-            BIN,
-        ])
-        .arg(config_path)
-        .env("HOME", home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        for (k, v) in extra_envs {
-            cmd.env(k, v);
-        }
-        let child = cmd
-            .spawn()
-            .expect("在 systemd-run 委派 scope 中启动 lancet-node 失败");
-        Self::wait_ready(
-            child,
-            home.join(".lattice/nodes/testnode.sock"),
-            Duration::from_secs(15),
-        )
+        let mut cmd = delegated();
+        cmd.arg(BIN).envs(extra_envs.iter().copied());
+        let child = spawn_node(&mut cmd, config_path, toml_content, home);
+        Self::wait_ready(child, home, Duration::from_secs(15))
     }
 
     fn start(config_path: &Path, toml_content: &str, home: &Path) -> Self {
-        std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
-        let child = Command::new(BIN)
-            .arg(config_path)
-            .env("HOME", home)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("启动 lancet-node 子进程失败");
-        Self::wait_ready(
-            child,
-            home.join(".lattice/nodes/testnode.sock"),
-            Duration::from_secs(10),
-        )
+        let child = spawn_node(&mut Command::new(BIN), config_path, toml_content, home);
+        Self::wait_ready(child, home, Duration::from_secs(10))
     }
 
-    fn wait_ready(mut child: Child, sock_path: PathBuf, timeout: Duration) -> Self {
-        let deadline = std::time::Instant::now() + timeout;
+    fn wait_ready(mut child: Child, home: &Path, timeout: Duration) -> Self {
+        let sock_path = home.join(".lattice/nodes/testnode.sock");
+        let deadline = Instant::now() + timeout;
         loop {
             match UnixStream::connect(&sock_path) {
                 Ok(stream) => {
@@ -99,7 +88,7 @@ impl NodeProcess {
                         }
                         panic!("节点提前退出（状态 {status}），标准错误：\n{stderr}");
                     }
-                    if std::time::Instant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         break;
                     }
                     thread::sleep(Duration::from_millis(20));
@@ -136,17 +125,14 @@ impl Drop for NodeProcess {
 }
 
 fn run_expect_failure(config_path: &Path, toml_content: &str, home: &Path) -> String {
-    std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
-    let mut child = Command::new(BIN)
-        .arg(config_path)
-        .env("HOME", home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动 lancet-node 子进程失败");
+    let child = spawn_node(&mut Command::new(BIN), config_path, toml_content, home);
+    wait_child_expect_failure(child, Duration::from_secs(2))
+}
 
+fn wait_child_expect_failure(mut child: Child, timeout: Duration) -> String {
     // 有限等待：节点若意外启动成功会一直监听，不能让测试挂起。
-    for _ in 0..100 {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("检查子进程状态失败") {
             assert!(!status.success(), "节点应当启动失败");
             let mut stderr = String::new();
@@ -166,7 +152,7 @@ fn run_expect_failure(config_path: &Path, toml_content: &str, home: &Path) -> St
     panic!("节点应当启动失败，却在规定时间内仍未退出");
 }
 
-fn send_request(stream: &mut UnixStream, request_id: u64, message: Request) -> Frame<Response> {
+fn send_only(stream: &mut UnixStream, request_id: u64, message: Request) {
     write_frame(
         stream,
         &Frame {
@@ -175,9 +161,19 @@ fn send_request(stream: &mut UnixStream, request_id: u64, message: Request) -> F
         },
     )
     .expect("发送请求帧失败");
+}
+
+fn read_reply(stream: &mut UnixStream) -> Frame<Response> {
     read_frame(stream)
         .expect("读取回复帧失败")
         .expect("期望收到回复帧，却遇到 EOF")
+}
+
+fn send_request(stream: &mut UnixStream, request_id: u64, message: Request) -> Frame<Response> {
+    send_only(stream, request_id, message);
+    let reply = read_reply(stream);
+    assert_eq!(reply.request_id, request_id);
+    reply
 }
 
 struct HelloInfo {
@@ -194,7 +190,6 @@ fn hello(stream: &mut UnixStream, request_id: u64) -> HelloInfo {
             supported_versions: vec![CXP_VERSION],
         },
     );
-    assert_eq!(resp.request_id, request_id);
     match resp.message {
         Response::HelloOk {
             version,
@@ -237,13 +232,31 @@ fn request(
     method: &str,
     arguments: Value,
 ) -> Request {
+    request_with_timeout(
+        call_id,
+        digest,
+        handle,
+        method,
+        arguments,
+        DEFAULT_TIMEOUT_MS,
+    )
+}
+
+fn request_with_timeout(
+    call_id: CallId,
+    digest: &CatalogDigest,
+    handle: &str,
+    method: &str,
+    arguments: Value,
+    remaining_ms: u64,
+) -> Request {
     Request::Execute {
         call_id,
         catalog_digest: digest.clone(),
         handle: handle.into(),
         method: method.into(),
         arguments,
-        remaining_ms: 20_000,
+        remaining_ms,
         output_limit: MAX_OUTPUT_LIMIT,
     }
 }
@@ -373,25 +386,42 @@ hosts = ["pypi.org"]
         "SearchHit",
         "ProcOutput"
     ]));
-    for kind in ["ReadDir", "WriteDir"] {
-        let reads = base
-            .ops()
-            .iter()
-            .filter(|op| op.handle_kind == kind && op.effects.is_empty());
-        assert!(
-            reads
-                .map(|op| op.method.as_str())
-                .eq(["read", "list", "search"])
-        );
+    let mut ops = base
+        .ops()
+        .iter()
+        .map(|op| ((op.handle_kind.as_str(), op.method.as_str()), op))
+        .collect::<BTreeMap<_, _>>();
+    let read = (["ReadDir", "WriteDir"].as_slice(), None);
+    let write = (["WriteDir"].as_slice(), Some(EffectKind::Write));
+    let exec = (["ExecEnv"].as_slice(), Some(EffectKind::Exec));
+    for ((kinds, effect), method, params) in [
+        (read, "read", "path missing_ok"),
+        (read, "list", "path missing_ok"),
+        (read, "search", "pattern glob"),
+        (write, "write", "path content"),
+        (write, "edit", "path old new all"),
+        (exec, "run", "argv cwd check"),
+        (exec, "pipe", "stages cwd check"),
+    ] {
+        for &kind in kinds {
+            let op = ops
+                .remove(&(kind, method))
+                .unwrap_or_else(|| panic!("缺少 {kind}.{method}"));
+            assert_eq!(op.effects, effect.as_slice(), "{kind}.{method}");
+            assert!(
+                op.docs.as_ref().is_some_and(|d| !d.is_empty()),
+                "{kind}.{method}"
+            );
+            assert!(
+                op.params
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .eq(params.split_whitespace()),
+                "{kind}.{method}"
+            );
+        }
     }
-    for op in base.ops().iter().filter(|op| !op.effects.is_empty()) {
-        let effect = match op.method.as_str() {
-            "run" | "pipe" => EffectKind::Exec,
-            "write" | "edit" => EffectKind::Write,
-            _ => panic!("意外效果 {op:?}"),
-        };
-        assert_eq!(op.effects, [effect]);
-    }
+    assert!(ops.is_empty(), "意外的操作：{:?}", ops.keys());
     let names: Vec<&str> = handles.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(names, ["app", "lib", "docs", "dev", "crates", "pypi"]);
 
@@ -951,14 +981,7 @@ state_dir = {state_dir:?}
 
     // 1. 未握手先发 describe：连接被关闭、无回复。
     let mut s1 = node.connect();
-    write_frame(
-        &mut s1,
-        &Frame {
-            request_id: 1,
-            message: Request::Describe,
-        },
-    )
-    .expect("发送 describe 失败");
+    send_only(&mut s1, 1, Request::Describe);
     let r1: Option<Frame<Response>> = read_frame(&mut s1).expect("读取 s1 失败");
     assert!(r1.is_none(), "未握手先发 describe 应直接关闭连接且无回复");
 
@@ -992,14 +1015,7 @@ state_dir = {state_dir:?}
             ..
         }
     ));
-    write_frame(
-        &mut connected,
-        &Frame {
-            request_id: 2,
-            message: msg,
-        },
-    )
-    .unwrap();
+    send_only(&mut connected, 2, msg);
     assert!(read_frame::<_, Response>(&mut connected).unwrap().is_none());
 }
 
@@ -1225,14 +1241,7 @@ fn sends_complete_oversized_skill_index() {
     let node = ws.start("", "skills=true");
     let mut stream = node.connect();
     hello(&mut stream, 1);
-    write_frame(
-        &mut stream,
-        &Frame {
-            request_id: 2,
-            message: Request::Describe,
-        },
-    )
-    .unwrap();
+    send_only(&mut stream, 2, Request::Describe);
     let frame = read_frame::<_, Value>(&mut stream).unwrap().unwrap();
     let skills = &frame.message["skills"];
     assert_eq!(skills.as_array().unwrap().len(), 6);

@@ -1,31 +1,14 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use super::{
-    BIN, NodeProcess, connect_ready, id, query_receipt, run_exec, run_expect_failure, send_request,
-};
-use lattice_cxp::*;
-use serde_json::{Value, json};
-use tempfile::TempDir;
+use super::*;
 
 fn temp_var_env() -> (TempDir, PathBuf) {
-    let root = tempfile::Builder::new()
-        .prefix("ln-env-")
-        .tempdir_in("/var/tmp")
-        .expect("在 /var/tmp 创建临时目录失败");
-    let home = root.path().join("home");
-    std::fs::create_dir(&home).expect("创建合成 home 失败");
-    (root, home)
+    temp_env_in("/var/tmp")
 }
 
 fn exec_req(name: &str, digest: &CatalogDigest, args: Value, remaining_ms: u64) -> Request {
@@ -34,16 +17,9 @@ fn exec_req(name: &str, digest: &CatalogDigest, args: Value, remaining_ms: u64) 
     } else {
         "run"
     };
-    Request::Execute {
-        call_id: id(name),
-        catalog_digest: digest.clone(),
-        handle: "dev".into(),
-        method: method.into(),
-        arguments: args,
-        remaining_ms,
-        output_limit: MAX_OUTPUT_LIMIT,
-    }
+    request_with_timeout(id(name), digest, "dev", method, args, remaining_ms)
 }
+
 fn proc_call(
     stream: &mut UnixStream,
     req_id: u64,
@@ -51,24 +27,11 @@ fn proc_call(
     digest: &CatalogDigest,
     args: Value,
 ) -> ExecuteOutcome {
-    run_exec(stream, req_id, exec_req(name, digest, args, 20_000))
-}
-
-fn send_only(stream: &mut UnixStream, request_id: u64, message: Request) {
-    write_frame(
+    run_exec(
         stream,
-        &Frame {
-            request_id,
-            message,
-        },
+        req_id,
+        exec_req(name, digest, args, DEFAULT_TIMEOUT_MS),
     )
-    .expect("发送请求帧失败");
-}
-
-fn read_reply(stream: &mut UnixStream) -> Frame<Response> {
-    read_frame(stream)
-        .expect("读取回复帧失败")
-        .expect("期望收到回复帧，却遇到 EOF")
 }
 
 /// 读取节点进程所属的委派根 `D`（即 `<scope>`，节点自身位于 `D/node`）。
@@ -235,48 +198,6 @@ fn wait_for_leaf_empty_or_gone(leaf: &Path, tracked_pids: &[u32], timeout: Durat
     }
 }
 
-fn wait_child_expect_failure(mut child: std::process::Child) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("检查子进程状态失败") {
-            assert!(!status.success(), "节点应当启动校验失败退出");
-            let mut stderr = String::new();
-            child
-                .stderr
-                .take()
-                .expect("缺少 stderr")
-                .read_to_string(&mut stderr)
-                .expect("读取 stderr 失败");
-            return stderr;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("节点应当启动失败，却未在时限内退出");
-}
-
-fn run_delegated_expect_failure(config_path: &Path, toml_content: &str, home: &Path) -> String {
-    std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
-    let child = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "-p",
-            "Delegate=yes",
-            "--quiet",
-            "--",
-            BIN,
-        ])
-        .arg(config_path)
-        .env("HOME", home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动委派测试节点失败");
-    wait_child_expect_failure(child)
-}
-
 #[test]
 fn visibility_ro_nested_submount_and_live_direct_write() {
     let (root, home) = temp_var_env();
@@ -334,41 +255,24 @@ tools = ["~/.mytool", "~/single_tool.txt"]
         ro = ro.to_str().unwrap(),
         unmounted = unmounted.to_str().unwrap(),
     );
-    std::fs::write(&config_path, &toml_content).expect("写入配置文件失败");
-
     // 在独立的委派 cgroup 与 user+mount 命名空间内先建立真实嵌套子挂载 ro/nested，再 exec 节点。
-    let child = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "-p",
-            "Delegate=yes",
-            "--quiet",
-            "--",
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"mount --bind "$1" "$2" && exec "$3" "$4""#,
-            "--",
-        ])
-        .arg(&nested_src)
-        .arg(&ro_nested)
-        .arg(BIN)
-        .arg(&config_path)
-        .env("HOME", &home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动带嵌套子挂载的测试节点失败");
-    let node = NodeProcess::wait_ready(
-        child,
-        home.join(".lattice/nodes/testnode.sock"),
-        Duration::from_secs(15),
-    );
+    let mut cmd = delegated();
+    cmd.args([
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"mount --bind "$1" "$2" && exec "$3" "$4""#,
+        "--",
+    ])
+    .arg(&nested_src)
+    .arg(&ro_nested)
+    .arg(BIN);
+    let child = spawn_node(&mut cmd, &config_path, &toml_content, &home);
+    let node = NodeProcess::wait_ready(child, &home, Duration::from_secs(15));
     let (mut stream, digest) = connect_ready(&node);
 
     // 1. 可见性、未授权 ENOENT、只读目录与嵌套子挂载写入均失败、默认 cwd 为私有家目录。
@@ -1757,28 +1661,16 @@ fn startup_validation_and_private_home_symlink_defense() {
             "[node]\nname = \"testnode\"\nstate_dir = {:?}\n\n[[env]]\nname = \"dev\"\n",
             st.to_str().unwrap()
         );
-        std::fs::write(&cfg, &toml).unwrap();
-        let child = Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "-p",
-                "Delegate=yes",
-                "--quiet",
-                "--",
+        let mut cmd = delegated();
+        cmd.args([
                 "/bin/sh",
                 "-c",
                 r#"cg="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"; mkdir "$cg/preexisting" || exit 99; exec "$1" "$2""#,
                 "_",
                 BIN,
-            ])
-            .arg(&cfg)
-            .env("HOME", &home)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("启动脏委派根测试失败");
-        let err = wait_child_expect_failure(child);
+            ]);
+        let child = spawn_node(&mut cmd, &cfg, &toml, &home);
+        let err = wait_child_expect_failure(child, Duration::from_secs(10));
         assert!(
             err.contains("dev")
                 && err.contains("不是本节点专用的")
@@ -1903,7 +1795,8 @@ fn startup_validation_and_private_home_symlink_defense() {
 
     for (name, toml, needles) in bad_cases {
         let cfg = root.path().join(format!("{name}.toml"));
-        let err = run_delegated_expect_failure(&cfg, &toml, &home);
+        let child = spawn_node(delegated().arg(BIN), &cfg, &toml, &home);
+        let err = wait_child_expect_failure(child, Duration::from_secs(10));
         for needle in needles {
             assert!(
                 err.contains(needle),

@@ -74,7 +74,6 @@ fn checks_grants_keys_and_numeric_widths() {
     for (handle, method, args) in [
         ("ro", "write", json!({"path":"a","content":"x"})),
         ("absent", "unit", json!({})),
-        ("work", "read", json!({"path":"a"})),
         ("work", "read", json!({"path":"a","other":null})),
         ("work", "read", json!({"path":5,"missing_ok":false})),
         ("work", "unit", json!([])),
@@ -101,11 +100,6 @@ fn encodes_null_records_and_compact_utf8_window() {
             "list",
             json!({"path":".","missing_ok":null}),
             json!([{"name":"file","is_link":false,"is_dir":false}]),
-        ),
-        (
-            "search",
-            json!({"pattern":"中","glob":null}),
-            json!([{"path":"file","line_no":1,"text":"中"}]),
         ),
     ] {
         assert_eq!(

@@ -97,7 +97,7 @@ pub struct EgressConfig {
 }
 
 /// 读取并解析配置文件，原地展开并解析主机路径。
-pub fn load(raw_config_path: &Path) -> anyhow::Result<LoadedConfig> {
+pub fn load(raw_config_path: &Path, home: &Path) -> anyhow::Result<LoadedConfig> {
     let config_path = std::fs::canonicalize(raw_config_path)
         .with_context(|| format!("无法解析配置文件路径：{}", raw_config_path.display()))?;
     let text = std::fs::read_to_string(&config_path)
@@ -121,10 +121,10 @@ pub fn load(raw_config_path: &Path) -> anyhow::Result<LoadedConfig> {
         }
     }
 
-    config.node.state_dir = resolve_state_dir(&config.node.state_dir)?;
+    config.node.state_dir = resolve_state_dir(&config.node.state_dir, home)?;
 
     for dir in &mut config.dir {
-        let expanded = expand_host_path(&dir.path)
+        let expanded = expand_host_path(&dir.path, home)
             .with_context(|| format!("工作目录 `{}` 的路径无效", dir.name))?;
         let canonical = std::fs::canonicalize(&expanded).with_context(|| {
             format!(
@@ -150,7 +150,7 @@ pub fn load(raw_config_path: &Path) -> anyhow::Result<LoadedConfig> {
             .chain(env.caches.iter_mut())
             .chain(env.path.iter_mut())
         {
-            *path = expand_host_path(path)
+            *path = expand_host_path(path, home)
                 .with_context(|| format!("执行环境 `{}` 的主机路径无效", env.name))?;
         }
     }
@@ -191,17 +191,17 @@ fn validate_references(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn expand_host_path(path: &Path) -> anyhow::Result<PathBuf> {
+fn expand_host_path(path: &Path, home: &Path) -> anyhow::Result<PathBuf> {
     let raw = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("配置路径不是有效 UTF-8：{}", path.display()))?;
 
     if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var("HOME").with_context(|| {
-            format!("配置路径 `{raw}` 使用了 `~/`，但环境变量 HOME 未设置或不是有效 UTF-8")
+        home.to_str().with_context(|| {
+            format!("配置路径 `{raw}` 使用了 `~/`，但环境变量 HOME 不是有效 UTF-8")
         })?;
         // 去掉多余的前导 `/`：`join` 遇到绝对路径会丢弃 HOME。
-        Ok(PathBuf::from(home).join(rest.trim_start_matches('/')))
+        Ok(home.join(rest.trim_start_matches('/')))
     } else if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
@@ -209,8 +209,8 @@ fn expand_host_path(path: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn resolve_state_dir(raw_path: &Path) -> anyhow::Result<PathBuf> {
-    let expanded = expand_host_path(raw_path).context("节点 `state_dir` 路径无效")?;
+fn resolve_state_dir(raw_path: &Path, home: &Path) -> anyhow::Result<PathBuf> {
+    let expanded = expand_host_path(raw_path, home).context("节点 `state_dir` 路径无效")?;
     match std::fs::canonicalize(&expanded) {
         Ok(canonical) => Ok(canonical),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

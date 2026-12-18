@@ -37,11 +37,11 @@ fn run() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .context("环境变量 HOME 必须为非空绝对路径")?;
-    let loaded = config::load(&config_arg)?;
+    let loaded = config::load(&config_arg, &home)?;
     let artifacts = lancet_node::tools::embedded_artifacts();
     let catalog = config::catalog::build(&loaded, &artifacts)?;
     config::startup::check_paths(&loaded)?;
-    let validated_envs = config::startup::check_env_paths(&loaded)?;
+    let validated_envs = config::startup::check_env_paths(&loaded, &home)?;
 
     let env_label = loaded
         .config

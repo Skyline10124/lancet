@@ -42,23 +42,19 @@ pub fn check_paths(loaded: &LoadedConfig) -> anyhow::Result<()> {
 /// 当配置授予了 `[[env]]` 时，执行环境路径、类型、隔离与保留挂载点校验。
 ///
 /// 未授予任何 `[[env]]` 时返回 `Ok(None)`，不施加任何附加限制。
-pub fn check_env_paths(loaded: &LoadedConfig) -> anyhow::Result<Option<ValidatedEnvs>> {
+pub fn check_env_paths(
+    loaded: &LoadedConfig,
+    home: &Path,
+) -> anyhow::Result<Option<ValidatedEnvs>> {
     if loaded.config.env.is_empty() {
         return Ok(None);
     }
 
-    let raw_home = std::env::var("HOME")
-        .context("启动校验失败：配置授予了执行环境，但环境变量 HOME 未设置或不是有效 UTF-8")?;
-    if raw_home.is_empty() || raw_home.as_bytes().contains(&0) {
-        anyhow::bail!("启动校验失败：环境变量 HOME 无效：{raw_home:?}");
-    }
-    let home_path = Path::new(&raw_home);
-    if !home_path.is_absolute() {
-        anyhow::bail!("启动校验失败：环境变量 HOME 必须是绝对路径：{raw_home}");
-    }
-    let host_home = normalize_lexical(home_path);
+    home.to_str()
+        .context("启动校验失败：配置授予了执行环境，但环境变量 HOME 不是有效 UTF-8")?;
+    let host_home = normalize_lexical(home);
     check_not_reserved_system_path("HOME", "家目录校验", &host_home)?;
-    let canonical_home = std::fs::canonicalize(home_path).ok();
+    let canonical_home = std::fs::canonicalize(home).ok();
 
     let state_dir = &loaded.config.node.state_dir;
     let mut validated_envs = Vec::with_capacity(loaded.config.env.len());

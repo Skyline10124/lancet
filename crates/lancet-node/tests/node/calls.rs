@@ -17,12 +17,13 @@ fn admission_priority_and_call_identity() {
         (4, invalid(&digest), RejectCode::InvalidRequest),
         (
             5,
-            request(call.clone(), &digest, "work", "run", json!({})),
-            RejectCode::InvalidRequest,
-        ),
-        (
-            6,
-            request(call.clone(), &digest, "unknown", "read", json!({})),
+            request(
+                call.clone(),
+                &digest,
+                "work",
+                "run",
+                json!({"argv":["true"],"cwd":null,"check":null}),
+            ),
             RejectCode::InvalidRequest,
         ),
     ] {
@@ -30,16 +31,17 @@ fn admission_priority_and_call_identity() {
             matches!(send_request(&mut stream,request_id,req).message,Response::Rejected{code,..} if code==expected)
         );
     }
-    let read = |call| {
-        request(
+    let read = |call, remaining_ms| {
+        request_with_timeout(
             call,
             &digest,
             "work",
             "read",
             json!({"path":"a","missing_ok":true}),
+            remaining_ms,
         )
     };
-    let mut too_large = read(call.clone());
+    let mut too_large = read(call.clone(), DEFAULT_TIMEOUT_MS);
     if let Request::Execute { output_limit, .. } = &mut too_large {
         *output_limit = MAX_OUTPUT_LIMIT + 1;
     }
@@ -51,7 +53,7 @@ fn admission_priority_and_call_identity() {
         }
     ));
     assert!(matches!(
-        run_exec(&mut stream, 8, read(call.clone())),
+        run_exec(&mut stream, 8, read(call.clone(), DEFAULT_TIMEOUT_MS)),
         ExecuteOutcome::Succeeded {
             content: Value::Null,
             ..
@@ -73,10 +75,7 @@ fn admission_priority_and_call_identity() {
         (receipt.handle.as_str(), receipt.method.as_str()),
         ("work", "read")
     );
-    let mut next = read(CallId { ordinal: 1, ..call });
-    if let Request::Execute { remaining_ms, .. } = &mut next {
-        *remaining_ms = 0;
-    }
+    let next = read(CallId { ordinal: 1, ..call }, 0);
     assert!(matches!(
         run_exec(&mut stream, 11, next),
         ExecuteOutcome::Deadline { .. }

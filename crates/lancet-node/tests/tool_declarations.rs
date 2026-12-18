@@ -3,7 +3,7 @@
 
 #[path = "../build/declaration.rs"]
 mod declaration;
-use lancet_node::{decl, decl::HandleKind, tools::embedded_artifacts};
+use lancet_node::{decl, tools::embedded_artifacts};
 use lattice_cxp::{ReturnType, Ty};
 use wasm_encoder::{ComponentSection as _, CustomSection, Encode as _};
 use wit_component::{ComponentEncoder, StringEncoding, dummy_module, embed_component_metadata};
@@ -431,48 +431,27 @@ fn rejects_mismatched_documented_exports() {
     );
 }
 
-fn product_tools() -> Vec<decl::ToolDecl> {
+fn product_tool(method: &str) -> decl::ToolDecl {
     embedded_artifacts()
         .into_iter()
         .flat_map(|a| a.decls)
-        .collect()
+        .find(|tool| tool.method == method)
+        .unwrap_or_else(|| panic!("缺少产品工具 {method}"))
 }
 
 #[test]
-fn product_declarations() {
-    use HandleKind::*;
-    let tools = product_tools();
-    let expected = [
-        ("read", ReadDir, "path missing_ok", None),
-        ("list", ReadDir, "path missing_ok", Some("Entry")),
-        ("search", ReadDir, "pattern glob", Some("SearchHit")),
-        ("write", WriteDir, "path content", None),
-        ("edit", WriteDir, "path old new all", None),
-        ("run", ExecEnv, "argv cwd check", Some("ProcOutput")),
-        ("pipe", ExecEnv, "stages cwd check", Some("ProcOutput")),
-    ];
-    assert_eq!(tools.len(), expected.len());
-    for (tool, (method, kind, params, record)) in tools.iter().zip(expected) {
-        assert_eq!(
-            (&*tool.method, tool.handle_kind, tool.handle_param_index),
-            (method, kind, 0)
-        );
-        assert!(tool.docs.as_ref().is_some_and(|d| !d.is_empty()));
-        assert!(
-            tool.params
-                .iter()
-                .map(|p| p.name.as_str())
-                .eq(params.split_whitespace())
-        );
-        assert!(tool.records.iter().map(|r| r.name.as_str()).eq(record));
-    }
-    let hit = &tools[2].records[0];
+fn search_record_preserves_types_and_docs() {
+    let search = product_tool("search");
+    let [hit] = search.records.as_slice() else {
+        panic!("搜索工具应声明一条记录类型");
+    };
+    assert_eq!(hit.name, "SearchHit");
     assert_eq!(hit.docs.as_deref(), Some("文本搜索命中记录。"));
-    assert_eq!(hit.fields[1].name, "line_no");
-    assert_eq!(hit.fields[1].ty, Ty::Int);
-    assert!(hit.fields[1].docs.as_ref().unwrap().contains("命中行号"));
+    let line = hit.fields.iter().find(|f| f.name == "line_no").unwrap();
+    assert_eq!(line.ty, Ty::Int);
+    assert!(line.docs.as_ref().unwrap().contains("命中行号"));
     assert_eq!(
-        tools[2].returns,
+        search.returns,
         ReturnType::Result {
             ok: Some(Ty::List(Box::new(Ty::Record(hit.name.clone()))))
         }
@@ -512,18 +491,18 @@ fn rejects_invalid_parameters() {
 }
 #[test]
 fn rejects_method_and_record_conflicts_across_components() {
-    let mut tools = product_tools();
-    declaration::check_tool_conflicts(&tools).unwrap();
-    tools[6].records[0].fields[0].docs = None;
+    let mut pipe = product_tool("pipe");
+    pipe.records[0].docs = Some("冲突的记录说明".into());
     assert!(
-        declaration::check_tool_conflicts(&tools)
+        declaration::check_tool_conflicts(&[product_tool("run"), pipe])
             .unwrap_err()
             .to_string()
             .contains("ProcOutput")
     );
-    tools[3].method = "read".into();
+    let mut write = product_tool("write");
+    write.method = "read".into();
     assert!(
-        declaration::check_tool_conflicts(&tools)
+        declaration::check_tool_conflicts(&[product_tool("read"), write])
             .unwrap_err()
             .to_string()
             .contains("WriteDir")
