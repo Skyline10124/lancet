@@ -7,6 +7,7 @@ mod calls;
 mod config;
 mod execute;
 mod server;
+mod skills;
 mod state;
 
 use std::path::PathBuf;
@@ -14,14 +15,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use lancet_node::act::ActRuntime;
 use lancet_node::dispatch::{Dispatcher, HandleSlot};
 use lancet_node::exec_env::{
     EnvMount, HostExecEnv, HostExecEnvSpec, cache, cgroup, check_bwrap_and_init,
     locate_init_binary, open_or_create_private_home, pin_tool_source, probe_sandbox,
 };
 use lancet_node::read_dir::HostDir;
-use lancet_protocol::Capabilities;
+use lattice_cxp::Capabilities;
 
 fn main() -> ExitCode {
     if let Err(err) = run() {
@@ -31,33 +31,17 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn validate_handle_names(runtime: &ActRuntime, cfg: &config::Config) -> anyhow::Result<()> {
-    let entries = cfg
-        .dir
-        .iter()
-        .map(|d| ("dir", d.name.as_str()))
-        .chain(cfg.env.iter().map(|e| ("env", e.name.as_str())))
-        .chain(cfg.egress.iter().map(|e| ("egress", e.name.as_str())));
-    for (table, name) in entries {
-        runtime
-            .check_handle_name(name)
-            .with_context(|| format!("配置 [[{table}]] 中的句柄名 `{name}` 无效"))?;
-    }
-    Ok(())
-}
-
 fn run() -> anyhow::Result<()> {
     let config_arg = parse_args()?;
-    let loaded = config::load(&config_arg)?;
-    let runtime = ActRuntime::load()?;
-    validate_handle_names(&runtime, &loaded.config)?;
-    let builtin_stub = runtime.builtin_stub()?;
-    let embedded_tools = lancet_node::tools::embedded_tools();
-    let act_stub = lancet_node::tools::render_act_stub(&builtin_stub, &embedded_tools);
-    let catalog = config::catalog::build(&loaded.config, act_stub, &embedded_tools)?;
-
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("环境变量 HOME 必须为非空绝对路径")?;
+    let loaded = config::load(&config_arg, &home)?;
+    let artifacts = lancet_node::tools::embedded_artifacts();
+    let catalog = config::catalog::build(&loaded, &artifacts)?;
     config::startup::check_paths(&loaded)?;
-    let validated_envs = config::startup::check_env_paths(&loaded)?;
+    let validated_envs = config::startup::check_env_paths(&loaded, &home)?;
 
     let env_label = loaded
         .config
@@ -79,8 +63,10 @@ fn run() -> anyhow::Result<()> {
     let node_id = state::load_or_create_node_id(&state_dir)?;
 
     let mut slots = Vec::with_capacity(loaded.config.dir.len() + loaded.config.env.len());
+    let mut skill_dirs = Vec::new();
     for dir in &loaded.config.dir {
         let host_dir = HostDir::open(&dir.name, &dir.path)?;
+        skill_dirs.push((host_dir.clone(), dir.skills));
         match dir.access {
             config::DirAccess::Read => slots.push(HandleSlot::ReadDir(host_dir)),
             config::DirAccess::Write => slots.push(HandleSlot::WriteDir(host_dir)),
@@ -173,27 +159,23 @@ fn run() -> anyhow::Result<()> {
         }
     }
 
-    let artifacts = lancet_node::tools::embedded_artifacts();
     // SAFETY: `embedded_artifacts()` 中的 `.cwasm` 均由同一构建、相同的 `engine_config()` 预编译。
-    let dispatcher = unsafe { Dispatcher::new(runtime.engine(), &artifacts, slots) }?;
+    let dispatcher = unsafe { Dispatcher::new(artifacts, slots) }?;
     let ledger = calls::Ledger::open(&state_dir, loaded.config.node.receipt_retention_ms)?;
 
     let view = server::NodeView {
         node_id,
-        display_name: loaded.config.node.display_name,
         capabilities: Capabilities {
-            settle_grace_ms: server::SETTLE_GRACE_MS,
+            settle_grace_ms: lancet_node::SETTLE_GRACE_MS,
             receipt_retention_ms: loaded.config.node.receipt_retention_ms,
         },
-        catalog_digest: catalog.digest,
-        environment_summary: catalog.summary,
-        tools: catalog.tools,
-        runtime,
+        catalog,
+        skill_dirs,
         dispatcher,
         ledger,
     };
 
-    server::serve(state_dir.path(), view)
+    server::serve(&home, &loaded.config.node.name, view)
 }
 
 fn parse_args() -> anyhow::Result<PathBuf> {

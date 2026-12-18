@@ -26,8 +26,8 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use crate::dispatch::MAX_TOOL_RESULT_BYTES;
 use crate::read_dir::HostDir;
+use lattice_cxp::MAX_OUTPUT_LIMIT;
 
 use self::cgroup::{
     CgroupRoot, MEMORY_MAX_BYTES, clear_cloexec, create_cloexec_pipe, write_zero_to_cgroup_procs,
@@ -61,8 +61,9 @@ pub struct ProcOutput {
 pub enum ExecRunOutcome {
     /// 目标进程正常结束（退出码可为非零，交由组件按 `check` 处理）。
     Finished(ProcOutput),
-    /// 调用方参数、私有家目录挂载点异常、目标启动失败、超窗或沙箱 OOM（映射为 `ScriptOrToolError`）。
+    /// 调用方参数、私有家目录挂载点异常、目标启动失败或沙箱 OOM（映射为 `ToolError`）。
     ToolError(String),
+    OutputLimitExceeded(String),
     /// 节点取消标志置位。
     Cancelled,
     /// 调用截止时间到达。
@@ -238,7 +239,9 @@ pub fn probe_sandbox(
             out.stdout,
             out.stderr
         ),
-        (_, ExecRunOutcome::ToolError(msg)) | (_, ExecRunOutcome::InternalError(msg)) => {
+        (_, ExecRunOutcome::ToolError(msg))
+        | (_, ExecRunOutcome::OutputLimitExceeded(msg))
+        | (_, ExecRunOutcome::InternalError(msg)) => {
             anyhow::bail!("执行环境 `{env_label}` 沙箱启动探针失败：{msg}")
         }
         (_, ExecRunOutcome::Cancelled) => {
@@ -1155,7 +1158,7 @@ fn monitor_and_teardown(
     let mut stderr_fd = Some(stderr_r);
 
     let mut status_parser = StatusParser::new();
-    let mut streams = DualStreamCapture::new(MAX_TOOL_RESULT_BYTES);
+    let mut streams = DualStreamCapture::new();
     let mut exit_status: Option<ExitStatus> = None;
     let mut interrupted: Option<InterruptKind> = None;
     let mut loop_err: Option<String> = None;
@@ -1409,26 +1412,19 @@ fn monitor_and_teardown(
 
     let code = exit_status_to_code(final_status);
     if streams.overflowed {
-        let mut msg = if code == 0 {
-            format!(
-                "{subject} 的输出合计 {} 字节，超过单次返回窗口 8 MiB（{MAX_TOOL_RESULT_BYTES} 字节）；请改用 `proc.pipe` 过滤后再返回",
-                streams.total_bytes()
-            )
-        } else {
-            format!(
-                "{subject} 以退出码 {code} 结束，且输出合计 {} 字节超过单次返回窗口 8 MiB（{MAX_TOOL_RESULT_BYTES} 字节）；请改用 `proc.pipe` 过滤后再返回",
-                streams.total_bytes()
-            )
-        };
-        let out_tail = streams.stdout_tail();
+        let mut msg = format!(
+            "{subject} 以退出码 {code} 结束，输出合计 {} 字节超过捕获上限 {MAX_OUTPUT_LIMIT} 字节，请改用 proc.pipe 过滤后再返回",
+            streams.total_bytes()
+        );
+        let out_tail = streams.stdout.tail_string();
         if !out_tail.is_empty() {
             msg.push_str(&format!("\nstdout 尾部（已截断）：\n{out_tail}"));
         }
-        let err_tail = streams.stderr_tail();
+        let err_tail = streams.stderr.tail_string();
         if !err_tail.is_empty() {
             msg.push_str(&format!("\nstderr 尾部（已截断）：\n{err_tail}"));
         }
-        return (any_started, ExecRunOutcome::ToolError(msg));
+        return (any_started, ExecRunOutcome::OutputLimitExceeded(msg));
     }
 
     let (stdout, stderr) = streams.into_strings();
@@ -1712,9 +1708,9 @@ struct DualStreamCapture {
 }
 
 impl DualStreamCapture {
-    fn new(window_bytes: usize) -> Self {
+    fn new() -> Self {
         Self {
-            remaining_window: window_bytes,
+            remaining_window: MAX_OUTPUT_LIMIT as usize,
             overflowed: false,
             stdout: SingleStream::new(),
             stderr: SingleStream::new(),
@@ -1742,14 +1738,6 @@ impl DualStreamCapture {
 
     fn total_bytes(&self) -> usize {
         self.stdout.total.saturating_add(self.stderr.total)
-    }
-
-    fn stdout_tail(&self) -> String {
-        self.stdout.tail_string()
-    }
-
-    fn stderr_tail(&self) -> String {
-        self.stderr.tail_string()
     }
 
     fn stderr_preview(&self) -> String {

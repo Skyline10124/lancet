@@ -8,38 +8,49 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
-use lancet_node::act::ActRuntime;
-use lancet_node::dispatch::Dispatcher;
-use lancet_protocol::{
-    Capabilities, CatalogDigest, EnvironmentSummary, Frame, ProtocolVersion, ReceiptLookup,
-    Request, Response, ToolSpec, read_frame, write_frame,
+use crate::{
+    calls::{Ledger, Operation},
+    execute, skills, state,
 };
-
-use crate::calls::Ledger;
-use crate::execute;
-
-/// 节点在 `hello_ok` 中声明的结算宽限毫秒数。
-pub const SETTLE_GRACE_MS: u64 = lancet_node::SETTLE_GRACE_MS;
+use anyhow::Context as _;
+use lancet_node::{dispatch::Dispatcher, read_dir::HostDir};
+use lattice_cxp::{
+    CXP_VERSION, Capabilities, Catalog, DescribeOk, Frame, NodeName, Request, Response,
+    node_socket_path, read_frame, write_frame,
+};
+use rustix::fs::{FlockOperation, Mode, OFlags};
 
 /// 连接线程共享的节点服务状态。
 pub struct NodeView {
     pub node_id: String,
-    pub display_name: String,
     pub capabilities: Capabilities,
-    pub catalog_digest: CatalogDigest,
-    pub environment_summary: EnvironmentSummary,
-    pub tools: Vec<ToolSpec>,
-    pub runtime: ActRuntime,
+    pub catalog: Catalog,
+    pub skill_dirs: Vec<(HostDir, bool)>,
     pub dispatcher: Dispatcher,
     pub ledger: Ledger,
 }
 
-/// 绑定 `<state_dir>/node.sock` 并为每条连接分派读线程处理请求。
-pub fn serve(state_dir: &Path, view: NodeView) -> anyhow::Result<()> {
-    let sock_path = state_dir.join("node.sock");
+/// 同名节点共用锁文件，只有持锁者才能清理残留套接字。
+pub fn serve(home: &Path, name: &NodeName, view: NodeView) -> anyhow::Result<()> {
+    let sock_path = node_socket_path(home, name);
+    state::create_private_dir(&home.join(".lattice"))?;
+    state::create_private_dir(sock_path.parent().expect("套接字有上级目录"))?;
+    let lock_path = sock_path.with_extension("lock");
+    let lock = rustix::fs::open(
+        &lock_path,
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .with_context(|| format!("打开节点锁 {} 失败", lock_path.display()))?;
+    rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).with_context(|| {
+        format!(
+            "无法取得节点 {} 的独占锁 {}",
+            name.as_str(),
+            lock_path.display()
+        )
+    })?;
     match std::fs::remove_file(&sock_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -80,16 +91,24 @@ fn handle_connection(mut stream: UnixStream, conn_id: u64, shared: &Arc<NodeView
     let Request::Hello { supported_versions } = first.message else {
         return;
     };
-    if !supported_versions.contains(&ProtocolVersion::V1) {
+    if !supported_versions.contains(&CXP_VERSION) {
+        let _ = write_frame(
+            &mut stream,
+            &Frame {
+                request_id: first.request_id,
+                message: Response::HelloUnsupported {
+                    supported_versions: vec![CXP_VERSION],
+                },
+            },
+        );
         return;
     }
 
     let hello_ok = Frame {
         request_id: first.request_id,
         message: Response::HelloOk {
-            version: ProtocolVersion::V1,
+            version: CXP_VERSION,
             node_id: shared.node_id.clone(),
-            display_name: shared.display_name.clone(),
             capabilities: shared.capabilities,
         },
     };
@@ -127,69 +146,52 @@ fn dispatch_request(
         Request::Describe => write_reply(
             writer,
             frame.request_id,
-            Response::DescribeOk {
-                catalog_digest: shared.catalog_digest.clone(),
-                environment_summary: shared.environment_summary.clone(),
-                tools: shared.tools.clone(),
-            },
+            Response::DescribeOk(DescribeOk::new(
+                shared.catalog.clone(),
+                skills::scan(&shared.skill_dirs),
+            )),
         ),
-        Request::Cancel { invocation_id } => {
-            shared.ledger.cancel(&invocation_id);
+        Request::Cancel { call_id } => {
+            shared.ledger.cancel(&call_id);
             write_reply(writer, frame.request_id, Response::CancelOk)
         }
-        Request::Receipt { invocation_id } => {
-            let lookup = match shared.ledger.query_receipt(&invocation_id) {
-                ReceiptLookup::Settled { receipt } => ReceiptLookup::Settled {
-                    receipt: receipt.truncate_to_frame(),
-                },
-                other => other,
-            };
+        Request::Receipt { call_id } => {
+            let lookup = shared.ledger.query_receipt(&call_id);
             write_reply(writer, frame.request_id, Response::ReceiptResult { lookup })
         }
         Request::Execute {
-            invocation_id,
+            call_id,
             catalog_digest,
-            tool,
+            handle,
+            method,
             arguments,
             remaining_ms,
             output_limit,
-            labels,
         } => {
-            let writes_possible = shared.dispatcher.has_effectful_handles();
-            let validation = execute::validate_execute(
-                &shared.catalog_digest,
-                &catalog_digest,
-                &tool,
-                &arguments,
-                output_limit,
-            );
-            match shared.ledger.admit_execute(
-                conn_id,
-                invocation_id,
+            let operation = Operation {
+                call_id,
                 catalog_digest,
-                tool,
-                labels,
-                writes_possible,
-                validation,
-            ) {
+                handle,
+                method,
+            };
+            match shared
+                .ledger
+                .admit_execute(conn_id, operation, shared.catalog.digest(), |op| {
+                    shared
+                        .dispatcher
+                        .prepare_call(&op.handle, &op.method, &arguments, output_limit)
+                }) {
                 Ok(admitted) => {
-                    let deadline = execute::compute_deadline(received_at, remaining_ms);
+                    let deadline = received_at + Duration::from_millis(remaining_ms);
                     let shared_bg = Arc::clone(shared);
                     let writer_bg = Arc::clone(writer);
                     let request_id = frame.request_id;
                     if let Err(err) = std::thread::Builder::new()
-                        .name(format!("act-exec-{conn_id}-{request_id}"))
+                        .name(format!("tool-exec-{conn_id}-{request_id}"))
                         .spawn(move || {
-                            execute::run_admitted(
-                                admitted,
-                                output_limit,
-                                deadline,
-                                &shared_bg.runtime,
-                                &shared_bg.dispatcher,
-                                &shared_bg.ledger,
-                                &writer_bg,
-                                request_id,
-                            );
+                            let response =
+                                execute::run_admitted(admitted, deadline, &shared_bg.ledger);
+                            write_reply(&writer_bg, request_id, response);
                         })
                     {
                         crate::calls::fatal_error(
@@ -198,13 +200,10 @@ fn dispatch_request(
                     }
                     true
                 }
-                Err(rejected) => write_reply(
+                Err((code, message)) => write_reply(
                     writer,
                     frame.request_id,
-                    Response::Rejected {
-                        code: rejected.code,
-                        message: rejected.message,
-                    },
+                    Response::Rejected { code, message },
                 ),
             }
         }

@@ -3,25 +3,23 @@
 
 //! API 工具分发层：κ 核对、组件实例化、数值转换、资源收窄、ε 记录与模板核对。
 
-use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-
+use crate::decl::{HandleKind, ToolDecl, wit_to_ident};
 use anyhow::Context as _;
-use lancet_protocol::{Change, EffectEntry, EffectKind, OutcomeKind, Residue, StepSummary};
-use lancet_tool_decl::{
-    ActContext, CoEffectItem, EffectItem, HandleGrant, HandleKind, ToolDecl, WitType,
+use lattice_cxp::{
+    Change, EffectEntry, EffectKind, MAX_OUTPUT_LIMIT, ReceiptOutcome, Residue, ToolError,
 };
 use serde_json::Value;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{
     Component, ComponentExportIndex, HasSelf, InstancePre, Linker, Resource, ResourceAny,
     ResourceTable, Type, Val,
 };
-use wasmtime::{Engine, Store};
+use wasmtime::{Engine, ResourceLimiter, Store, UpdateDeadline};
 
-use crate::act::{DispatchArgument, Interrupt, MemoryBudget, check_epoch_interrupt};
 use crate::exec_env::{ExecRunOutcome, HostExecEnv};
 use crate::read_dir::HostDir;
 
@@ -41,8 +39,90 @@ wasmtime::component::bindgen!({
 /// 单次 API 工具组件调用的线性内存上限（128 MiB）。
 pub const TOOL_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
-/// 单次 API 工具调用交回脚本的成功值紧凑 JSON 字节上限（8 MiB）。
-pub const MAX_TOOL_RESULT_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Debug)]
+enum Interrupt {
+    MemoryLimit,
+    Failure(ToolError),
+    Cancelled,
+    Deadline,
+}
+
+impl fmt::Display for Interrupt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failure(e) => f.write_str(&e.message),
+            Self::MemoryLimit => write!(f, "组件超出线性内存上限"),
+            Self::Cancelled => f.write_str("组件已被取消"),
+            Self::Deadline => f.write_str("组件到达截止时间"),
+        }
+    }
+}
+
+impl std::error::Error for Interrupt {}
+
+struct MemoryBudget {
+    allocated_bytes: usize,
+}
+
+impl ResourceLimiter for MemoryBudget {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let delta = desired.saturating_sub(current);
+        let total = self.allocated_bytes.saturating_add(delta);
+        if total > TOOL_MEMORY_LIMIT_BYTES {
+            return Err(wasmtime::Error::new(Interrupt::MemoryLimit));
+        }
+        self.allocated_bytes = total;
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+fn check_epoch_interrupt(
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> wasmtime::Result<UpdateDeadline> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(wasmtime::Error::new(Interrupt::Cancelled));
+    }
+    if Instant::now() >= deadline {
+        return Err(wasmtime::Error::new(Interrupt::Deadline));
+    }
+    Ok(UpdateDeadline::Continue(1))
+}
+
+fn new_tool_engine() -> anyhow::Result<Engine> {
+    let engine = Engine::new(&crate::engine::engine_config())
+        .map_err(anyhow::Error::from)
+        .context("创建工具引擎失败")?;
+    let weak = engine.weak();
+    std::thread::Builder::new()
+        .name("tool-epoch".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+                let Some(engine) = weak.upgrade() else {
+                    break;
+                };
+                engine.increment_epoch();
+            }
+        })
+        .context("启动工具 epoch 计时线程失败")?;
+
+    Ok(engine)
+}
 
 /// 分发层按配置顺序持有的统一授权槽位（依次为目录与执行环境）。
 #[derive(Clone)]
@@ -78,35 +158,6 @@ pub struct WriteDirResource(HostDir);
 /// 压入工具组件 `ResourceTable` 的 `exec-env` 资源。
 pub struct ExecEnvResource(HostExecEnv);
 
-/// 分发层检测到的节点内部契约违反或宿主内部故障（以 wasmtime 陷入中止整个 `act` 并结算为 `InternalError`）。
-#[derive(Debug)]
-pub(crate) enum DispatchTrap {
-    EffectOutOfTemplate {
-        tool: String,
-        handle: String,
-        kind: EffectKind,
-    },
-    HostInternal {
-        message: String,
-    },
-}
-
-impl fmt::Display for DispatchTrap {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EffectOutOfTemplate { tool, handle, kind } => {
-                write!(
-                    f,
-                    "工具 `{tool}` 在句柄 `{handle}` 上产生的 {kind:?} effect 越出模板"
-                )
-            }
-            Self::HostInternal { message } => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for DispatchTrap {}
-
 /// 待加载的工具组件声明与预编译产物。
 pub struct ComponentArtifact<'a> {
     pub name: &'a str,
@@ -114,24 +165,25 @@ pub struct ComponentArtifact<'a> {
     pub cwasm: &'a [u8],
 }
 
-/// 持有预链接 API 工具组件、统一授权槽位及对应调用授权上下文的分发器。
-#[derive(Clone)]
 pub struct Dispatcher {
-    inner: Arc<DispatcherInner>,
-}
-
-struct DispatcherInner {
-    engine: Engine,
-    components: Vec<InstancePre<ToolStoreState>>,
-    tools: HashMap<String, PreparedTool>,
+    tools: Vec<Arc<PreparedTool>>,
     slots: Vec<HandleSlot>,
-    context: ActContext,
 }
 
 struct PreparedTool {
     decl: ToolDecl,
-    component_idx: usize,
+    pre: InstancePre<ToolStoreState>,
     func_index: ComponentExportIndex,
+    param_types: Vec<Type>,
+}
+
+/// 受理时固定工具、授权与已按 WIT 位宽转换的数据。资源在执行线程的 Store 内注入。
+pub struct PreparedCall {
+    tool: Arc<PreparedTool>,
+    slot: HandleSlot,
+    args: Vec<Val>,
+    allowed: Vec<(String, EffectKind)>,
+    output_limit: u64,
 }
 
 struct ToolStoreState {
@@ -181,11 +233,14 @@ impl ToolStoreState {
                 stderr: out.stderr,
             })),
             ExecRunOutcome::ToolError(msg) => Ok(Err(msg)),
+            ExecRunOutcome::OutputLimitExceeded(message) => Err(wasmtime::Error::new(
+                Interrupt::Failure(ToolError::new("OutputLimitExceeded", message)),
+            )),
             ExecRunOutcome::Cancelled => Err(wasmtime::Error::new(Interrupt::Cancelled)),
             ExecRunOutcome::Deadline => Err(wasmtime::Error::new(Interrupt::Deadline)),
-            ExecRunOutcome::InternalError(message) => {
-                Err(wasmtime::Error::new(DispatchTrap::HostInternal { message }))
-            }
+            ExecRunOutcome::InternalError(message) => Err(wasmtime::Error::new(
+                Interrupt::Failure(ToolError::new("InternalError", message)),
+            )),
         }
     }
 }
@@ -315,30 +370,51 @@ impl lancet::host::handles::HostEgress for ToolStoreState {
     }
 }
 
+fn check_mount_grants(slots: &[HandleSlot]) -> anyhow::Result<()> {
+    for slot in slots {
+        let HandleSlot::ExecEnv(env) = slot else {
+            continue;
+        };
+        for mount in env.mounts() {
+            let required = if mount.writable {
+                HandleKind::WriteDir
+            } else {
+                HandleKind::ReadDir
+            };
+            if !slots
+                .get(mount.slot as usize)
+                .is_some_and(|s| s.name() == mount.dir.name() && required.accepts(s.handle_kind()))
+            {
+                anyhow::bail!(
+                    "执行环境 {} 挂载的工作目录 {} 在槽位 {} 未授予 {required:?} 权限",
+                    env.name(),
+                    mount.dir.name(),
+                    mount.slot
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Dispatcher {
-    /// 反序列化并预链接工具组件列表，按槽位顺序绑定节点授予的目录与执行环境资源并构建唯一 `ActContext`。
-    ///
     /// # Safety
-    ///
-    /// `components` 中每个条目的 `cwasm` 字节切片必须来自同一构建、并由与 `engine`
-    /// 一致的 `wasmtime::Config` 预编译产生。
+    /// 组件必须由同一构建使用相同的引擎配置预编译。
     pub unsafe fn new(
-        engine: &Engine,
-        components: &[ComponentArtifact<'_>],
+        components: Vec<ComponentArtifact<'_>>,
         slots: Vec<HandleSlot>,
     ) -> anyhow::Result<Self> {
-        let mut linker = Linker::<ToolStoreState>::new(engine);
+        check_mount_grants(&slots)?;
+        let engine = new_tool_engine()?;
+        let mut linker = Linker::<ToolStoreState>::new(&engine);
         ToolHost::add_to_linker::<_, HasSelf<ToolStoreState>>(&mut linker, |state| state)
             .map_err(anyhow::Error::from)
             .context("注册宿主接口 lancet:host 失败")?;
 
-        let mut prepared_components = Vec::with_capacity(components.len());
-        let mut tools = HashMap::new();
-        let mut all_decls = Vec::new();
-
+        let mut tools = Vec::new();
         for artifact in components {
             // SAFETY: 预编译产物均在同一构建由与 `engine` 一致的 `engine_config()` 生成。
-            let component = unsafe { Component::deserialize(engine, artifact.cwasm) }
+            let component = unsafe { Component::deserialize(&engine, artifact.cwasm) }
                 .map_err(anyhow::Error::from)
                 .with_context(|| format!("反序列化预编译工具组件 `{}` 失败", artifact.name))?;
             let instance_pre = linker
@@ -346,10 +422,7 @@ impl Dispatcher {
                 .map_err(anyhow::Error::from)
                 .with_context(|| format!("预链接工具组件 `{}` 失败", artifact.name))?;
 
-            let component_idx = prepared_components.len();
-            prepared_components.push(instance_pre);
-
-            for decl in &artifact.decls {
+            for decl in artifact.decls {
                 let iface_index = component
                     .get_export_index(None, &decl.wit_interface)
                     .ok_or_else(|| {
@@ -359,260 +432,214 @@ impl Dispatcher {
                             decl.wit_interface
                         )
                     })?;
-                let func_index = component
-                    .get_export_index(Some(&iface_index), &decl.wit_function)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "工具组件 `{}` 接口 `{}` 缺少导出函数 `{}`",
-                            artifact.name,
-                            decl.wit_interface,
-                            decl.wit_function
-                        )
-                    })?;
-                tools.insert(
-                    decl.wit_export(),
-                    PreparedTool {
-                        decl: decl.clone(),
-                        component_idx,
-                        func_index,
-                    },
-                );
-                all_decls.push(decl.clone());
+                let Some((ComponentItem::ComponentFunc(func), func_index)) =
+                    component.get_export(Some(&iface_index), &decl.wit_function)
+                else {
+                    anyhow::bail!("组件 {} 缺少函数 {}", artifact.name, decl.wit_function)
+                };
+                let param_types = func
+                    .params()
+                    .enumerate()
+                    .filter_map(|(i, (_, ty))| (i != decl.handle_param_index).then_some(ty))
+                    .collect();
+                tools.push(Arc::new(PreparedTool {
+                    decl,
+                    pre: instance_pre.clone(),
+                    func_index,
+                    param_types,
+                }));
             }
         }
-
-        let handles = slots
-            .iter()
-            .enumerate()
-            .map(|(slot_idx, item)| HandleGrant {
-                name: item.name().to_owned(),
-                kind: item.handle_kind(),
-                slot: slot_idx as u32,
-            })
-            .collect();
-        let context = ActContext {
-            tools: all_decls,
-            handles,
-        };
-
-        Ok(Self {
-            inner: Arc::new(DispatcherInner {
-                engine: engine.clone(),
-                components: prepared_components,
-                tools,
-                slots,
-                context,
-            }),
-        })
+        Ok(Self { tools, slots })
     }
 
-    /// 返回与当前分发器授权句柄一致的 `act` 上下文。
-    pub fn context(&self) -> &ActContext {
-        &self.inner.context
-    }
-
-    /// 返回本次授权中是否包含可写目录或执行环境句柄（重启恢复时无法排除已产生 effect）。
-    pub fn has_effectful_handles(&self) -> bool {
-        self.inner
+    pub fn prepare_call(
+        &self,
+        handle: &str,
+        method: &str,
+        arguments: &Value,
+        output_limit: u64,
+    ) -> Result<PreparedCall, String> {
+        if output_limit > MAX_OUTPUT_LIMIT {
+            return Err(format!(
+                "output_limit {output_limit} 超过上限 {MAX_OUTPUT_LIMIT}"
+            ));
+        }
+        let slot = self
             .slots
             .iter()
-            .any(|slot| matches!(slot, HandleSlot::WriteDir(_) | HandleSlot::ExecEnv(_)))
-    }
-
-    /// 核对 κ、在隔离 `Store` 中运行工具组件、执行统一 ε 归集与模板核对、返回窗口与步骤摘要记录。
-    #[allow(clippy::too_many_arguments)]
-    pub fn call(
-        &self,
-        tool_id: &str,
-        args: &[DispatchArgument],
-        deadline: Instant,
-        cancelled: Arc<AtomicBool>,
-        steps: &Mutex<Vec<StepSummary>>,
-        effects: &Mutex<Vec<EffectEntry>>,
-    ) -> wasmtime::Result<Result<String, String>> {
-        let Some(prepared) = self.inner.tools.get(tool_id) else {
-            return record_tool_err(steps, tool_id, format!("未知的 API 工具：`{tool_id}`"));
-        };
-        let step_name = &prepared.decl.script_name;
-
-        if let Err(msg) = check_coeffects(
-            &prepared.decl,
+            .find(|s| s.name() == handle)
+            .ok_or_else(|| format!("未授予句柄 {handle}"))?;
+        let tool = self
+            .tools
+            .iter()
+            .find(|t| t.decl.method == method && t.decl.handle_kind.accepts(slot.handle_kind()))
+            .ok_or_else(|| format!("句柄 {handle} 不支持方法 {method}"))?;
+        let obj = arguments.as_object().ok_or("arguments 必须是 JSON 对象")?;
+        let decl = &tool.decl;
+        if obj.len() != decl.params.len() {
+            return Err(format!("方法 {method} 需要 {} 个参数", decl.params.len()));
+        }
+        let mut args = Vec::with_capacity(obj.len() + 1);
+        for (param, ty) in decl.params.iter().zip(&tool.param_types) {
+            let value = obj
+                .get(&param.name)
+                .ok_or_else(|| format!("缺少参数 {}", param.name))?;
+            args.push(json_to_val(&param.name, ty, value)?);
+        }
+        Ok(PreparedCall {
+            tool: Arc::clone(tool),
+            slot: slot.clone(),
             args,
-            &self.inner.context.handles,
-            &self.inner.slots,
-        ) {
-            return record_tool_err(steps, step_name, msg);
-        }
-
-        let allowed_effects = instantiate_allowed_effects(
-            &prepared.decl,
-            args,
-            &self.inner.context.handles,
-            &self.inner.slots,
-        );
-
-        let mut store = new_tool_store(&self.inner.engine, deadline, cancelled);
-        let body_outcome = (|| -> CallBodyOutcome {
-            let pre = &self.inner.components[prepared.component_idx];
-            let instance = match pre.instantiate(&mut store) {
-                Ok(inst) => inst,
-                Err(err) => return CallBodyOutcome::WasmtimeErr(err),
-            };
-
-            let func = instance
-                .get_func(&mut store, prepared.func_index)
-                .expect("导出函数索引来自同一组件，不会缺失");
-
-            let wit_args = match self.build_wit_args(&prepared.decl, &func, &mut store, args) {
-                Ok(vals) => vals,
-                Err(msg) => return CallBodyOutcome::ToolErr(msg),
-            };
-
-            let result_count = func.ty(&store).results().len();
-            let mut results = vec![Val::Bool(false); result_count];
-            if let Err(err) = func.call(&mut store, &wit_args, &mut results) {
-                return CallBodyOutcome::WasmtimeErr(err);
-            }
-
-            let json_val = match extract_result_json(&results) {
-                Ok(Ok(val)) => val,
-                Ok(Err(tool_err)) => return CallBodyOutcome::ToolErr(tool_err),
-                Err(conv_err) => return CallBodyOutcome::ToolErr(conv_err),
-            };
-
-            let compact_json =
-                serde_json::to_string(&json_val).expect("已校验的返回值 JSON 序列化不会失败");
-
-            if compact_json.len() > MAX_TOOL_RESULT_BYTES {
-                return CallBodyOutcome::ToolErr(format!(
-                    "工具 `{step_name}` 的返回值有 {} 字节，超过单次返回窗口 8 MiB（{MAX_TOOL_RESULT_BYTES} 字节）；请改用 `proc.pipe` 过滤后再返回",
-                    compact_json.len()
-                ));
-            }
-            CallBodyOutcome::OkJson(compact_json)
-        })();
-
-        // 统一收尾：先把本次调用实际落地的变更归入 act 回执，再核对是否越出声明的 effect 模板。
-        let call_effects = std::mem::take(&mut store.data_mut().call_effects);
-        let mut violation: Option<(String, EffectKind)> = None;
-        for entry in &call_effects {
-            if !allowed_effects.contains(&(entry.handle().to_owned(), entry.kind())) {
-                violation = Some((entry.handle().to_owned(), entry.kind()));
-                break;
-            }
-        }
-        if !call_effects.is_empty() {
-            append_effects(effects, call_effects);
-        }
-        if let Some((handle, kind)) = violation {
-            record_step(steps, step_name, OutcomeKind::Failed);
-            return Err(wasmtime::Error::new(DispatchTrap::EffectOutOfTemplate {
-                tool: step_name.clone(),
-                handle,
-                kind,
-            }));
-        }
-
-        match body_outcome {
-            CallBodyOutcome::OkJson(compact_json) => {
-                record_step(steps, step_name, OutcomeKind::Succeeded);
-                Ok(Ok(compact_json))
-            }
-            CallBodyOutcome::ToolErr(msg) => record_tool_err(steps, step_name, msg),
-            CallBodyOutcome::WasmtimeErr(err) => handle_wasmtime_error(step_name, err, steps),
-        }
-    }
-
-    fn build_wit_args(
-        &self,
-        decl: &ToolDecl,
-        func: &wasmtime::component::Func,
-        store: &mut Store<ToolStoreState>,
-        args: &[DispatchArgument],
-    ) -> Result<Vec<Val>, String> {
-        let param_types: Vec<Type> = func.ty(&*store).params().map(|(_, ty)| ty).collect();
-        let mut wit_args = Vec::with_capacity(decl.params.len());
-        for ((param, wit_ty), arg) in decl.params.iter().zip(param_types.iter()).zip(args.iter()) {
-            match (&param.ty, arg) {
-                (WitType::Handle { kind, .. }, DispatchArgument::HandleRef(slot)) => {
-                    let handle_slot = &self.inner.slots[*slot as usize];
-                    let any = match kind {
-                        HandleKind::ReadDir => {
-                            let host_dir = match handle_slot {
-                                HandleSlot::ReadDir(d) | HandleSlot::WriteDir(d) => d.clone(),
-                                HandleSlot::ExecEnv(_) => {
-                                    unreachable!("κ 已保证 ReadDir 形参只接收目录槽位");
-                                }
-                            };
-                            let resource = store
-                                .data_mut()
-                                .table
-                                .push(ReadDirResource(host_dir))
-                                .map_err(|err| {
-                                format!("注入只读目录句柄 `{}` 失败：{err}", param.name)
-                            })?;
-                            ResourceAny::try_from_resource(resource, &mut *store).map_err(
-                                |err| format!("转换只读目录句柄 `{}` 失败：{err}", param.name),
-                            )?
-                        }
-                        HandleKind::WriteDir => {
-                            let HandleSlot::WriteDir(host_dir) = handle_slot else {
-                                unreachable!("κ 已保证 WriteDir 形参只接收可写目录槽位");
-                            };
-                            let resource = store
-                                .data_mut()
-                                .table
-                                .push(WriteDirResource(host_dir.clone()))
-                                .map_err(|err| {
-                                    format!("注入可写目录句柄 `{}` 失败：{err}", param.name)
-                                })?;
-                            ResourceAny::try_from_resource(resource, &mut *store).map_err(
-                                |err| format!("转换可写目录句柄 `{}` 失败：{err}", param.name),
-                            )?
-                        }
-                        HandleKind::ExecEnv => {
-                            let HandleSlot::ExecEnv(env) = handle_slot else {
-                                unreachable!("κ 已保证 ExecEnv 形参只接收执行环境槽位");
-                            };
-                            let resource = store
-                                .data_mut()
-                                .table
-                                .push(ExecEnvResource(env.clone()))
-                                .map_err(|err| {
-                                    format!("注入执行环境句柄 `{}` 失败：{err}", param.name)
-                                })?;
-                            ResourceAny::try_from_resource(resource, &mut *store).map_err(
-                                |err| format!("转换执行环境句柄 `{}` 失败：{err}", param.name),
-                            )?
-                        }
-                        HandleKind::Egress => {
-                            unreachable!("网络出口句柄随 #9 注入")
-                        }
-                    };
-                    wit_args.push(Val::Resource(any));
-                }
-                (WitType::Handle { .. }, _) | (_, DispatchArgument::HandleRef(_)) => {
-                    unreachable!("κ 已保证句柄形参拿到 HandleRef，解释器对数据形参只传 ValueJson");
-                }
-                (_, DispatchArgument::ValueJson(raw_json)) => {
-                    let parsed: Value = serde_json::from_str(raw_json).map_err(|err| {
-                        format!(
-                            "工具 `{}` 参数 `{}` JSON 解析失败：{err}",
-                            decl.script_name, param.name
-                        )
-                    })?;
-                    wit_args.push(json_to_val(&param.name, wit_ty, &parsed)?);
-                }
-            }
-        }
-        Ok(wit_args)
+            allowed: allowed_effects(decl.handle_kind, slot),
+            output_limit,
+        })
     }
 }
 
-enum CallBodyOutcome {
-    OkJson(String),
-    ToolErr(String),
-    WasmtimeErr(wasmtime::Error),
+fn allowed_effects(kind: HandleKind, slot: &HandleSlot) -> Vec<(String, EffectKind)> {
+    let mut allowed: Vec<_> = kind
+        .declared_effects()
+        .into_iter()
+        .map(|effect| (slot.name().to_owned(), effect))
+        .collect();
+    if let HandleSlot::ExecEnv(env) = slot {
+        for m in env.mounts().iter().filter(|m| m.writable) {
+            allowed.push((m.dir.name().to_owned(), EffectKind::Write));
+        }
+    }
+    allowed
+}
+
+impl PreparedCall {
+    pub fn writes_possible(&self) -> bool {
+        !self.allowed.is_empty()
+    }
+
+    pub fn execute(
+        mut self,
+        deadline: Instant,
+        cancelled: Arc<AtomicBool>,
+    ) -> (ReceiptOutcome, Vec<EffectEntry>) {
+        let mut store = new_tool_store(self.tool.pre.engine(), deadline, cancelled);
+        let result = self.invoke(&mut store);
+        let effects = store.into_data().call_effects;
+        let outcome = if let Some(entry) = effects.iter().find(|e| {
+            !self
+                .allowed
+                .iter()
+                .any(|(name, kind)| name == e.handle() && *kind == e.kind())
+        }) {
+            failed(ToolError::new(
+                "InternalError",
+                format!(
+                    "句柄 {} 的 {:?} effect 越出模板",
+                    entry.handle(),
+                    entry.kind()
+                ),
+            ))
+        } else {
+            match result {
+                Ok(content) => {
+                    let mut bytes = JsonSize(0);
+                    serde_json::to_writer(&mut bytes, &content).expect("返回值可编码为 JSON");
+                    let bytes = bytes.0;
+                    if bytes > self.output_limit {
+                        failed(ToolError::new(
+                            "OutputLimitExceeded",
+                            format!(
+                                "返回值 {bytes} 字节超过 output_limit 上限 {} 字节，请改用 proc.pipe 过滤后再返回",
+                                self.output_limit
+                            ),
+                        ))
+                    } else {
+                        ReceiptOutcome::Succeeded { content }
+                    }
+                }
+                Err(err) => match err.downcast_ref::<Interrupt>() {
+                    Some(Interrupt::Deadline) => ReceiptOutcome::Deadline,
+                    Some(Interrupt::Cancelled) => ReceiptOutcome::Cancelled,
+                    Some(Interrupt::Failure(error)) => failed(error.clone()),
+                    Some(Interrupt::MemoryLimit) => failed(ToolError::new(
+                        "ToolError",
+                        format!("组件超出线性内存上限 {TOOL_MEMORY_LIMIT_BYTES} 字节"),
+                    )),
+                    None => failed(ToolError::new(
+                        "ToolError",
+                        format!("工具陷入：{}", err.root_cause()),
+                    )),
+                },
+            }
+        };
+        (outcome, effects)
+    }
+
+    fn invoke(&mut self, store: &mut Store<ToolStoreState>) -> wasmtime::Result<Value> {
+        let instance = self.tool.pre.instantiate(&mut *store)?;
+        let func = instance
+            .get_func(&mut *store, self.tool.func_index)
+            .expect("导出索引来自同一组件");
+        let decl = &self.tool.decl;
+        let resource = match (decl.handle_kind, &self.slot) {
+            (HandleKind::ReadDir, HandleSlot::ReadDir(d) | HandleSlot::WriteDir(d)) => {
+                inject(store, ReadDirResource(d.clone()))?
+            }
+            (HandleKind::WriteDir, HandleSlot::WriteDir(d)) => {
+                inject(store, WriteDirResource(d.clone()))?
+            }
+            (HandleKind::ExecEnv, HandleSlot::ExecEnv(e)) => {
+                inject(store, ExecEnvResource(e.clone()))?
+            }
+            _ => unreachable!("已核对句柄授权"),
+        };
+        self.args
+            .insert(decl.handle_param_index, Val::Resource(resource));
+        let mut results = vec![Val::Bool(false); func.ty(&*store).results().len()];
+        func.call(store, &self.args, &mut results)?;
+        let value = match results.first() {
+            None | Some(Val::Result(Ok(None))) => return Ok(Value::Null),
+            Some(Val::Result(Ok(Some(val)))) => val.as_ref(),
+            Some(Val::Result(Err(Some(err)))) => {
+                let Val::String(msg) = err.as_ref() else {
+                    unreachable!("错误类型已校验")
+                };
+                return Err(wasmtime::Error::new(Interrupt::Failure(ToolError::new(
+                    "ToolError",
+                    msg,
+                ))));
+            }
+            Some(val) => val,
+        };
+        val_to_json(value).map_err(wasmtime::Error::msg)
+    }
+}
+
+fn inject<T: Send + Sync + 'static>(
+    store: &mut Store<ToolStoreState>,
+    value: T,
+) -> wasmtime::Result<ResourceAny> {
+    let resource = store.data_mut().table.push(value)?;
+    ResourceAny::try_from_resource(resource, store)
+}
+
+// 超窗值可能包含大量需要转义的字符，计长时不分配整份 JSON。
+struct JsonSize(u64);
+
+impl std::io::Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn failed(mut error: ToolError) -> ReceiptOutcome {
+    error
+        .message
+        .truncate(error.message.floor_char_boundary(16_384));
+    ReceiptOutcome::Failed { error }
 }
 
 fn new_tool_store(
@@ -623,7 +650,7 @@ fn new_tool_store(
     let mut store = Store::new(
         engine,
         ToolStoreState {
-            memory: MemoryBudget::new(TOOL_MEMORY_LIMIT_BYTES),
+            memory: MemoryBudget { allocated_bytes: 0 },
             deadline,
             cancelled,
             table: ResourceTable::new(),
@@ -637,122 +664,6 @@ fn new_tool_store(
         check_epoch_interrupt(state.deadline, &state.cancelled)
     });
     store
-}
-
-fn append_effects(effects: &Mutex<Vec<EffectEntry>>, entries: Vec<EffectEntry>) {
-    let mut guard = effects.lock().expect("effect 互斥锁不应中毒");
-    guard.extend(entries);
-}
-
-pub(crate) fn instantiate_allowed_effects(
-    decl: &ToolDecl,
-    args: &[DispatchArgument],
-    grants: &[HandleGrant],
-    slots: &[HandleSlot],
-) -> HashSet<(String, EffectKind)> {
-    let mut allowed = HashSet::new();
-    for item in &decl.templates.effects {
-        match *item {
-            EffectItem::Effect(idx, kind) => {
-                let DispatchArgument::HandleRef(slot) = args[idx] else {
-                    continue;
-                };
-                let Some(grant) = grants.iter().find(|g| g.slot == slot) else {
-                    continue;
-                };
-                let proto_kind = match kind {
-                    lancet_tool_decl::EffectKind::Write => EffectKind::Write,
-                    lancet_tool_decl::EffectKind::Exec => EffectKind::Exec,
-                    lancet_tool_decl::EffectKind::Emit => EffectKind::Emit,
-                };
-                allowed.insert((grant.name.clone(), proto_kind));
-            }
-            EffectItem::WriteWritableMountsOf(idx) => {
-                let DispatchArgument::HandleRef(slot) = args[idx] else {
-                    continue;
-                };
-                if let Some(HandleSlot::ExecEnv(env)) = slots.get(slot as usize) {
-                    for mount in env.mounts() {
-                        if mount.writable {
-                            allowed.insert((mount.dir.name().to_owned(), EffectKind::Write));
-                        }
-                    }
-                }
-            }
-            EffectItem::EmitViaEgressOf(_) => {
-                // 网络出口归 #9，本阶段展开为空。
-            }
-        }
-    }
-    allowed
-}
-
-fn record_step(steps: &Mutex<Vec<StepSummary>>, tool_id: &str, outcome: OutcomeKind) {
-    let mut guard = steps.lock().expect("步骤互斥锁不应中毒");
-    guard.push(StepSummary {
-        tool: tool_id.to_owned(),
-        outcome,
-    });
-}
-
-fn record_tool_err(
-    steps: &Mutex<Vec<StepSummary>>,
-    tool_id: &str,
-    msg: String,
-) -> wasmtime::Result<Result<String, String>> {
-    record_step(steps, tool_id, OutcomeKind::Failed);
-    Ok(Err(msg))
-}
-
-fn handle_wasmtime_error(
-    tool_id: &str,
-    err: wasmtime::Error,
-    steps: &Mutex<Vec<StepSummary>>,
-) -> wasmtime::Result<Result<String, String>> {
-    if err.downcast_ref::<DispatchTrap>().is_some() {
-        record_step(steps, tool_id, OutcomeKind::Failed);
-        return Err(err);
-    }
-    match err.downcast_ref::<Interrupt>() {
-        Some(Interrupt::Deadline) => {
-            record_step(steps, tool_id, OutcomeKind::Deadline);
-            Err(wasmtime::Error::new(Interrupt::Deadline))
-        }
-        Some(Interrupt::Cancelled) => {
-            record_step(steps, tool_id, OutcomeKind::Cancelled);
-            Err(wasmtime::Error::new(Interrupt::Cancelled))
-        }
-        Some(Interrupt::MemoryLimit) => record_tool_err(
-            steps,
-            tool_id,
-            format!("工具 `{tool_id}` 超出内存上限 {TOOL_MEMORY_LIMIT_BYTES} 字节"),
-        ),
-        None => record_tool_err(
-            steps,
-            tool_id,
-            format!("工具 `{tool_id}` 陷入：{}", err.root_cause()),
-        ),
-    }
-}
-
-fn extract_result_json(results: &[Val]) -> Result<Result<Value, String>, String> {
-    if results.is_empty() {
-        return Ok(Ok(Value::Null));
-    }
-    match &results[0] {
-        Val::Result(res) => match res {
-            Ok(Some(ok_val)) => Ok(Ok(val_to_json(ok_val)?)),
-            Ok(None) => Ok(Ok(Value::Null)),
-            Err(Some(err_val)) => {
-                let Val::String(msg) = &**err_val else {
-                    unreachable!("声明加载已校验 result 错误类型必为 string");
-                };
-                Ok(Err(msg.clone()))
-            }
-            Err(None) => unreachable!("声明加载已校验 result 错误类型必为 string"),
-        },
-        other => Ok(Ok(val_to_json(other)?)),
-    }
 }
 
 fn json_to_val(param_name: &str, ty: &Type, value: &Value) -> Result<Val, String> {
@@ -810,36 +721,37 @@ fn json_to_val(param_name: &str, ty: &Type, value: &Value) -> Result<Val, String
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Val::List(converted))
         }
+        Type::Record(record) => {
+            let obj = value
+                .as_object()
+                .filter(|o| o.len() == record.fields().len())
+                .ok_or_else(|| format!("参数 {param_name} 的记录字段不符"))?;
+            let mut fields = Vec::with_capacity(obj.len());
+            for field in record.fields() {
+                let key = wit_to_ident(field.name);
+                let item = obj
+                    .get(&key)
+                    .ok_or_else(|| format!("参数 {param_name} 缺少字段 {key}"))?;
+                fields.push((field.name.to_owned(), json_to_val(&key, &field.ty, item)?));
+            }
+            Ok(Val::Record(fields))
+        }
         _ => unreachable!("声明加载已校验参数 `{param_name}` 为支持的 WIT 数据类型"),
     }
 }
 
 fn parse_signed(param_name: &str, value: &Value, min: i64, max: i64) -> Result<i64, String> {
-    let Some(num) = value.as_i64() else {
-        return Err(format!(
-            "参数 `{param_name}` 的值超出有符号整数范围 [{min}, {max}]"
-        ));
-    };
-    if num < min || num > max {
-        return Err(format!(
-            "参数 `{param_name}` 的值 {num} 超出范围 [{min}, {max}]"
-        ));
-    }
-    Ok(num)
+    value
+        .as_i64()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("参数 `{param_name}` 需要 [{min}, {max}] 范围内的整数"))
 }
 
 fn parse_unsigned(param_name: &str, value: &Value, max: u64) -> Result<u64, String> {
-    let Some(num) = value.as_u64() else {
-        return Err(format!(
-            "参数 `{param_name}` 的值超出无符号整数范围 [0, {max}]"
-        ));
-    };
-    if num > max {
-        return Err(format!(
-            "参数 `{param_name}` 的值 {num} 超出范围 [0, {max}]"
-        ));
-    }
-    Ok(num)
+    value
+        .as_u64()
+        .filter(|&n| n <= max)
+        .ok_or_else(|| format!("参数 `{param_name}` 需要 [0, {max}] 范围内的整数"))
 }
 
 fn val_to_json(val: &Val) -> Result<Value, String> {
@@ -870,7 +782,7 @@ fn val_to_json(val: &Val) -> Result<Value, String> {
         Val::Record(fields) => {
             let mut map = serde_json::Map::with_capacity(fields.len());
             for (name, field_val) in fields {
-                map.insert(name.clone(), val_to_json(field_val)?);
+                map.insert(wit_to_ident(name), val_to_json(field_val)?);
             }
             Ok(Value::Object(map))
         }
@@ -878,337 +790,65 @@ fn val_to_json(val: &Val) -> Result<Value, String> {
     }
 }
 
-/// 核对本次调用实参及授予句柄是否满足工具声明中的 co-effect 模板 κ。
-pub(crate) fn check_coeffects(
-    decl: &ToolDecl,
-    args: &[DispatchArgument],
-    grants: &[HandleGrant],
-    slots: &[HandleSlot],
-) -> Result<(), String> {
-    for item in &decl.templates.coeffects {
-        match *item {
-            CoEffectItem::Uses(i, _) => {
-                let param = &decl.params[i];
-                let WitType::Handle { kind, .. } = param.ty else {
-                    unreachable!("CoEffectItem::Uses 只能引用句柄形参");
-                };
-                let slot = match &args[i] {
-                    DispatchArgument::HandleRef(slot) => *slot,
-                    DispatchArgument::ValueJson(_) => {
-                        return Err(format!(
-                            "工具 `{}` 参数 `{}` 需要句柄实参",
-                            decl.script_name, param.name
-                        ));
-                    }
-                };
-                let grant = grants
-                    .iter()
-                    .find(|g| g.slot == slot)
-                    .ok_or_else(|| format!("句柄槽位 {slot} 未授予给本次调用"))?;
-                // 模式由形参种类决定，种类接受即模式满足：`ReadDir` 形参对应 `Read`，`WriteDir` 形参对应 `ReadWrite`。
-                if !kind.accepts(grant.kind) {
-                    return Err(format!(
-                        "工具 `{}` 参数 `{}` 需要 `{kind:?}` 句柄，实际传入 `{:?}`",
-                        decl.script_name, param.name, grant.kind
-                    ));
-                }
-            }
-            CoEffectItem::MountsOf(i) => {
-                let param = &decl.params[i];
-                let slot = match &args[i] {
-                    DispatchArgument::HandleRef(slot) => *slot,
-                    DispatchArgument::ValueJson(_) => {
-                        return Err(format!(
-                            "工具 `{}` 参数 `{}` 需要执行环境句柄实参",
-                            decl.script_name, param.name
-                        ));
-                    }
-                };
-                let env_grant = grants
-                    .iter()
-                    .find(|g| g.slot == slot)
-                    .ok_or_else(|| format!("执行环境槽位 {slot} 未授予给本次调用"))?;
-                let Some(HandleSlot::ExecEnv(env)) = slots.get(slot as usize) else {
-                    return Err(format!(
-                        "执行环境 `{}`（槽位 {slot}）缺少执行环境槽位",
-                        env_grant.name
-                    ));
-                };
-                for mount in env.mounts() {
-                    let mount_name = mount.dir.name();
-                    let dir_grant = grants
-                        .iter()
-                        .find(|g| g.slot == mount.slot && g.name == mount_name)
-                        .ok_or_else(|| {
-                            format!(
-                                "执行环境 `{}` 挂载的工作目录 `{}`（槽位 {}）未授予给本次调用",
-                                env_grant.name, mount_name, mount.slot
-                            )
-                        })?;
-                    let required = if mount.writable {
-                        HandleKind::WriteDir
-                    } else {
-                        HandleKind::ReadDir
-                    };
-                    if !required.accepts(dir_grant.kind) {
-                        return Err(format!(
-                            "执行环境 `{}` 挂载的工作目录 `{}` 需要 `{required:?}` 权限，实际授予 `{:?}`",
-                            env_grant.name, mount_name, dir_grant.kind
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lancet_tool_decl::{
-        CoEffectItem, EffectItem, HandleKind, Mode, ParamDecl, ReturnType, Templates, WitType,
-    };
-
-    fn sample_decl(mode: Mode, recv_kind: HandleKind) -> ToolDecl {
-        ToolDecl {
-            script_name: "fs.op".to_owned(),
-            wit_interface: "lancet:test/fs@0.1.0".to_owned(),
-            wit_function: "op".to_owned(),
-            docs: None,
-            params: vec![
-                ParamDecl {
-                    name: "dir".to_owned(),
-                    ty: WitType::Handle {
-                        kind: recv_kind,
-                        borrow: true,
-                    },
-                },
-                ParamDecl {
-                    name: "path".to_owned(),
-                    ty: WitType::String,
-                },
-            ],
-            result: ReturnType::Unit,
-            records: Vec::new(),
-            templates: Templates {
-                coeffects: vec![CoEffectItem::Uses(0, Some(mode))],
-                effects: Vec::new(),
-            },
-        }
-    }
-
-    fn sample_exec_decl() -> ToolDecl {
-        ToolDecl {
-            script_name: "proc.run".to_owned(),
-            wit_interface: "lancet:proc-run/proc@0.1.0".to_owned(),
-            wit_function: "run".to_owned(),
-            docs: None,
-            params: vec![
-                ParamDecl {
-                    name: "env".to_owned(),
-                    ty: WitType::Handle {
-                        kind: HandleKind::ExecEnv,
-                        borrow: true,
-                    },
-                },
-                ParamDecl {
-                    name: "argv".to_owned(),
-                    ty: WitType::List(Box::new(WitType::String)),
-                },
-            ],
-            result: ReturnType::Unit,
-            records: Vec::new(),
-            templates: Templates {
-                coeffects: vec![CoEffectItem::Uses(0, None), CoEffectItem::MountsOf(0)],
-                effects: vec![
-                    EffectItem::Effect(0, lancet_tool_decl::EffectKind::Exec),
-                    EffectItem::WriteWritableMountsOf(0),
-                    EffectItem::EmitViaEgressOf(0),
-                ],
-            },
-        }
-    }
+    use crate::exec_env::EnvMount;
+    use serde_json::json;
 
     #[test]
-    fn check_coeffects_enforces_grants_and_modes() {
-        let read_decl = sample_decl(Mode::Read, HandleKind::ReadDir);
-        let write_decl = sample_decl(Mode::ReadWrite, HandleKind::WriteDir);
-        let empty_slots: Vec<HandleSlot> = Vec::new();
-
-        let ro_grant = HandleGrant {
-            name: "ro".to_owned(),
-            kind: HandleKind::ReadDir,
-            slot: 0,
-        };
-        let rw_grant = HandleGrant {
-            name: "rw".to_owned(),
-            kind: HandleKind::WriteDir,
-            slot: 1,
-        };
-        let env_grant = HandleGrant {
-            name: "env".to_owned(),
-            kind: HandleKind::ExecEnv,
-            slot: 2,
-        };
-
-        let path_arg = DispatchArgument::ValueJson("\"a.txt\"".to_owned());
-
-        // 槽位未授予。
-        assert!(
-            check_coeffects(
-                &read_decl,
-                &[DispatchArgument::HandleRef(9), path_arg.clone()],
-                std::slice::from_ref(&ro_grant),
-                &empty_slots,
-            )
-            .is_err()
-        );
-
-        // 需要 ReadWrite 而只授予 ReadDir。
-        assert!(
-            check_coeffects(
-                &write_decl,
-                &[DispatchArgument::HandleRef(0), path_arg.clone()],
-                std::slice::from_ref(&ro_grant),
-                &empty_slots,
-            )
-            .is_err()
-        );
-
-        // 该传句柄处传了 JSON。
-        assert!(
-            check_coeffects(
-                &read_decl,
-                &[path_arg.clone(), path_arg.clone()],
-                std::slice::from_ref(&ro_grant),
-                &empty_slots,
-            )
-            .is_err()
-        );
-
-        // 句柄种类不匹配（ExecEnv 传给 ReadDir）。
-        assert!(
-            check_coeffects(
-                &read_decl,
-                &[DispatchArgument::HandleRef(2), path_arg.clone()],
-                &[env_grant],
-                &empty_slots,
-            )
-            .is_err()
-        );
-
-        // Read 接受 ReadDir 与 WriteDir；ReadWrite 接受 WriteDir。
-        check_coeffects(
-            &read_decl,
-            &[DispatchArgument::HandleRef(0), path_arg.clone()],
-            &[ro_grant],
-            &empty_slots,
-        )
-        .expect("Read 应接受 ReadDir");
-        check_coeffects(
-            &read_decl,
-            &[DispatchArgument::HandleRef(1), path_arg.clone()],
-            std::slice::from_ref(&rw_grant),
-            &empty_slots,
-        )
-        .expect("Read 应接受 WriteDir");
-        check_coeffects(
-            &write_decl,
-            &[DispatchArgument::HandleRef(1), path_arg],
-            &[rw_grant],
-            &empty_slots,
-        )
-        .expect("ReadWrite 应接受 WriteDir");
-    }
-
-    #[test]
-    fn exec_env_templates_expand_mounts_and_writable_effects() {
-        let tmp = tempfile::tempdir().expect("创建临时目录失败");
-        let ro_path = tmp.path().join("ro");
-        let rw_path = tmp.path().join("rw");
-        std::fs::create_dir(&ro_path).unwrap();
-        std::fs::create_dir(&rw_path).unwrap();
-        let ro_dir = HostDir::open("ro", &ro_path).unwrap();
-        let rw_dir = HostDir::open("rw", &rw_path).unwrap();
-
+    fn mount_grants_and_allowed_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = HostDir::open("work", root.path()).unwrap();
         let env = HostExecEnv::for_unit_test(
             "dev",
-            vec![
-                crate::exec_env::EnvMount {
-                    slot: 0,
-                    dir: ro_dir.clone(),
-                    writable: false,
-                },
-                crate::exec_env::EnvMount {
-                    slot: 1,
-                    dir: rw_dir.clone(),
-                    writable: true,
-                },
-            ],
+            vec![EnvMount {
+                slot: 0,
+                dir: dir.clone(),
+                writable: true,
+            }],
         );
-        let slots = vec![
-            HandleSlot::ReadDir(ro_dir),
-            HandleSlot::WriteDir(rw_dir),
-            HandleSlot::ExecEnv(env),
-        ];
-
-        let exec_decl = sample_exec_decl();
-        let argv_arg = DispatchArgument::ValueJson("[\"true\"]".to_owned());
-        let args = [DispatchArgument::HandleRef(2), argv_arg];
-
-        let ro_grant = HandleGrant {
-            name: "ro".to_owned(),
-            kind: HandleKind::ReadDir,
-            slot: 0,
+        // SAFETY: 测试使用本次构建的内嵌组件。
+        let build = |slot| unsafe {
+            Dispatcher::new(
+                crate::tools::embedded_artifacts(),
+                vec![slot, HandleSlot::ExecEnv(env.clone())],
+            )
         };
-        let rw_grant = HandleGrant {
-            name: "rw".to_owned(),
-            kind: HandleKind::WriteDir,
-            slot: 1,
-        };
-        let env_grant = HandleGrant {
-            name: "dev".to_owned(),
-            kind: HandleKind::ExecEnv,
-            slot: 2,
-        };
-
-        // 全部挂载目录与模式满足时，MountsOf 通过。
-        let full_grants = [ro_grant.clone(), rw_grant.clone(), env_grant.clone()];
-        check_coeffects(&exec_decl, &args, &full_grants, &slots)
-            .expect("挂载目录均已按模式授予时 MountsOf 应通过");
-
-        // 缺少挂载目录授权时拒绝。
-        let missing_rw = [ro_grant.clone(), env_grant.clone()];
-        assert!(
-            check_coeffects(&exec_decl, &args, &missing_rw, &slots).is_err(),
-            "缺少已挂载目录授权时 MountsOf 应失败"
-        );
-
-        // 可写挂载对应的槽位只有 ReadDir 授权时拒绝。
-        let downgraded_rw = [
-            ro_grant,
-            HandleGrant {
-                name: "rw".to_owned(),
-                kind: HandleKind::ReadDir,
-                slot: 1,
-            },
-            env_grant,
-        ];
-        assert!(
-            check_coeffects(&exec_decl, &args, &downgraded_rw, &slots).is_err(),
-            "可写挂载仅获只读授权时 MountsOf 应失败"
-        );
-
-        // WriteWritableMountsOf 只列出实际可写挂载；EmitViaEgressOf 展开为空。
-        let allowed = instantiate_allowed_effects(&exec_decl, &args, &full_grants, &slots);
+        let err = build(HandleSlot::ReadDir(dir.clone()))
+            .err()
+            .expect("只读槽位不能授权可写挂载");
+        assert!(err.to_string().contains("work"), "{err}");
+        let dispatcher = build(HandleSlot::WriteDir(dir)).unwrap();
+        let args = json!({"argv":["true"],"cwd":null,"check":null});
+        let call = dispatcher.prepare_call("dev", "run", &args, 100).unwrap();
         assert_eq!(
-            allowed,
-            HashSet::from([
-                ("dev".to_owned(), EffectKind::Exec),
-                ("rw".to_owned(), EffectKind::Write),
-            ])
+            call.allowed,
+            vec![
+                ("dev".into(), EffectKind::Exec),
+                ("work".into(), EffectKind::Write)
+            ]
         );
+    }
+
+    #[test]
+    fn unexpected_effect_is_retained() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = HostDir::open("work", root.path()).unwrap();
+        // SAFETY: 测试使用本次构建的内嵌组件。
+        let dispatcher = unsafe {
+            Dispatcher::new(
+                crate::tools::embedded_artifacts(),
+                vec![HandleSlot::WriteDir(dir)],
+            )
+        }
+        .unwrap();
+        let mut call = dispatcher
+            .prepare_call("work", "write", &json!({"path":"a","content":"x"}), 100)
+            .unwrap();
+        call.allowed.clear();
+        let (out, effects) = call.execute(Instant::now() + Duration::from_secs(5), Arc::default());
+        assert!(matches!(out,ReceiptOutcome::Failed{error} if error.code=="InternalError"));
+        assert_eq!(effects[0].kind(), EffectKind::Write);
     }
 }

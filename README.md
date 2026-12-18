@@ -1,6 +1,6 @@
 # LANCET
 
-LANCET 是用 Rust 编写的独立工具执行运行时 `lancet-node`，对外提供 `act`。
+本仓库提供面向 Linux 软件工作区的 [CXP 节点](docs/architecture/lancet-node/README.md) `lancet-node`。
 
 > **警告**：项目处于早期搭建与快速迭代阶段，接口、配置和实现仍会有破坏性调整，请勿用于生产环境。
 >
@@ -8,18 +8,29 @@ LANCET 是用 Rust 编写的独立工具执行运行时 `lancet-node`，对外�
 
 ## 定位与状态
 
-- **职责**：作为独立的工具执行运行时 `lancet-node`，向调用方提供 `act` 工具面，承接脚本化编排、组件隔离执行与调用回执。
-- **当前状态**：仓库已完成治理文档与 `xtask` 工程基线初始化；`lancet-node` 与 `act` 的架构决策及业务 crate 将在后续 ADR 与合同中定稿并演进。
+`lancet-node` 通过 [CXP v2](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md) 提供文件读取、搜索、写入、编辑、进程和管道操作。节点按工作目录与执行环境授权，报告可用技能，持久保存每次调用的回执。
+
+## 启动
+
+按[节点配置](docs/architecture/lancet-node/config.md)准备配置文件。只授予工作目录时，可在仓库根目录运行以下命令。
+
+```sh
+cargo build -p lancet-node
+target/debug/lancet-node /绝对路径/node.toml
+```
+
+授予执行环境时，按[启动校验](docs/architecture/lancet-node/config.md#启动校验)准备独立的 cgroup v2 委派根。LATTICE 通过[节点名](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#节点名与连接)连接节点。
 
 ## 环境要求与验证
 
-目前仅支持 Linux 主机。Rust 工具链版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定。
+目前仅支持 Linux 主机。Rust 工具链版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定。工具组件使用 `wasm32-unknown-unknown` 目标。执行环境测试需要 systemd 用户会话、bubblewrap、Landlock、cgroup v2 内存控制器和支持 `FICLONE` 的缓存文件系统。
 
 在仓库根目录运行本地检查：
 
 ```sh
 cargo xtask docs-check
 cargo xtask ci
+cargo test --workspace
 ```
 
 ## 开发与贡献

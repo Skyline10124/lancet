@@ -42,13 +42,9 @@ impl Guest for ToolProbe {
         Err(format!("写入 `{path}` 后故意报错"))
     }
 
-    fn write_first(
-        dst: &WriteDir,
-        _other: &WriteDir,
-        path: String,
-        content: String,
-    ) -> Result<(), String> {
-        dst.write(&path, &content)
+    fn unit(_dir: &ReadDir) {}
+    fn optional(_dir: &ReadDir) -> exports::lancet::tool_probe::probe::Sample {
+        exports::lancet::tool_probe::probe::Sample { maybe_text: None }
     }
 }
 

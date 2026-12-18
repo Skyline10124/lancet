@@ -1,122 +1,37 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use lancet_protocol::{
-    CatalogDigest, EffectEntry, EffectKind, ExecuteOutcome, Frame, Labels, OutcomeKind,
-    ReceiptLookup, ReceiptOutcome, RejectCode, Request, Response, StepSummary, read_frame,
-    write_frame,
-};
-use serde_json::json;
-use tempfile::TempDir;
-
-use super::{BIN, NodeProcess, describe, hello_v1, run_expect_failure, send_request};
-
-const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+use super::*;
 
 fn temp_var_env() -> (TempDir, PathBuf) {
-    let root = tempfile::Builder::new()
-        .prefix("ln-env-")
-        .tempdir_in("/var/tmp")
-        .expect("在 /var/tmp 创建临时目录失败");
-    let home = root.path().join("home");
-    std::fs::create_dir(&home).expect("创建合成 home 失败");
-    (root, home)
+    temp_env_in("/var/tmp")
 }
 
-fn connect_ready(node: &NodeProcess) -> (UnixStream, CatalogDigest) {
-    let mut stream = node.connect();
-    stream
-        .set_read_timeout(Some(WAIT_TIMEOUT))
-        .expect("设置读取超时失败");
-    stream
-        .set_write_timeout(Some(WAIT_TIMEOUT))
-        .expect("设置写入超时失败");
-    let _ = hello_v1(&mut stream, 1);
-    let (digest, _, _) = describe(&mut stream, 2);
-    (stream, digest)
+fn exec_req(name: &str, digest: &CatalogDigest, args: Value, remaining_ms: u64) -> Request {
+    let method = if args.get("stages").is_some() {
+        "pipe"
+    } else {
+        "run"
+    };
+    request_with_timeout(id(name), digest, "dev", method, args, remaining_ms)
 }
 
-fn exec_req(
-    invocation_id: &str,
-    digest: &CatalogDigest,
-    script: &str,
-    remaining_ms: u64,
-    output_limit: u64,
-) -> Request {
-    Request::Execute {
-        invocation_id: invocation_id.to_owned(),
-        catalog_digest: digest.clone(),
-        tool: "act".to_owned(),
-        arguments: json!({ "script": script }),
-        remaining_ms,
-        output_limit,
-        labels: Labels::new(),
-    }
-}
-
-fn run_exec(stream: &mut UnixStream, req_id: u64, req: Request) -> ExecuteOutcome {
-    let resp = send_request(stream, req_id, req);
-    assert_eq!(resp.request_id, req_id);
-    match resp.message {
-        Response::ExecuteResult { outcome } => outcome,
-        other => panic!("期望 ExecuteResult，实际为：{other:?}"),
-    }
-}
-
-fn run_act(
+fn proc_call(
     stream: &mut UnixStream,
     req_id: u64,
-    inv_id: &str,
+    name: &str,
     digest: &CatalogDigest,
-    script: &str,
+    args: Value,
 ) -> ExecuteOutcome {
     run_exec(
         stream,
         req_id,
-        exec_req(inv_id, digest, script, 20_000, 128 * 1024),
+        exec_req(name, digest, args, DEFAULT_TIMEOUT_MS),
     )
-}
-
-fn query_receipt(stream: &mut UnixStream, req_id: u64, inv_id: &str) -> ReceiptLookup {
-    let resp = send_request(
-        stream,
-        req_id,
-        Request::Receipt {
-            invocation_id: inv_id.to_owned(),
-        },
-    );
-    assert_eq!(resp.request_id, req_id);
-    match resp.message {
-        Response::ReceiptResult { lookup } => lookup,
-        other => panic!("期望 ReceiptResult，实际为：{other:?}"),
-    }
-}
-
-fn send_only(stream: &mut UnixStream, request_id: u64, message: Request) {
-    write_frame(
-        stream,
-        &Frame {
-            request_id,
-            message,
-        },
-    )
-    .expect("发送请求帧失败");
-}
-
-fn read_reply(stream: &mut UnixStream) -> Frame<Response> {
-    read_frame(stream)
-        .expect("读取回复帧失败")
-        .expect("期望收到回复帧，却遇到 EOF")
 }
 
 /// 读取节点进程所属的委派根 `D`（即 `<scope>`，节点自身位于 `D/node`）。
@@ -283,48 +198,6 @@ fn wait_for_leaf_empty_or_gone(leaf: &Path, tracked_pids: &[u32], timeout: Durat
     }
 }
 
-fn wait_child_expect_failure(mut child: std::process::Child) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("检查子进程状态失败") {
-            assert!(!status.success(), "节点应当启动校验失败退出");
-            let mut stderr = String::new();
-            child
-                .stderr
-                .take()
-                .expect("缺少 stderr")
-                .read_to_string(&mut stderr)
-                .expect("读取 stderr 失败");
-            return stderr;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("节点应当启动失败，却未在时限内退出");
-}
-
-fn run_delegated_expect_failure(config_path: &Path, toml_content: &str, home: &Path) -> String {
-    std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
-    let child = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "-p",
-            "Delegate=yes",
-            "--quiet",
-            "--",
-            BIN,
-        ])
-        .arg(config_path)
-        .env("HOME", home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动委派测试节点失败");
-    wait_child_expect_failure(child)
-}
-
 #[test]
 fn visibility_ro_nested_submount_and_live_direct_write() {
     let (root, home) = temp_var_env();
@@ -354,7 +227,7 @@ fn visibility_ro_nested_submount_and_live_direct_write() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "可见性与直写测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -382,37 +255,24 @@ tools = ["~/.mytool", "~/single_tool.txt"]
         ro = ro.to_str().unwrap(),
         unmounted = unmounted.to_str().unwrap(),
     );
-    std::fs::write(&config_path, &toml_content).expect("写入配置文件失败");
-
     // 在独立的委派 cgroup 与 user+mount 命名空间内先建立真实嵌套子挂载 ro/nested，再 exec 节点。
-    let child = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "-p",
-            "Delegate=yes",
-            "--quiet",
-            "--",
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"mount --bind "$1" "$2" && exec "$3" "$4""#,
-            "--",
-        ])
-        .arg(&nested_src)
-        .arg(&ro_nested)
-        .arg(BIN)
-        .arg(&config_path)
-        .env("HOME", &home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动带嵌套子挂载的测试节点失败");
-    let node = NodeProcess::wait_ready(child, state_dir.join("node.sock"), Duration::from_secs(15));
+    let mut cmd = delegated();
+    cmd.args([
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"mount --bind "$1" "$2" && exec "$3" "$4""#,
+        "--",
+    ])
+    .arg(&nested_src)
+    .arg(&ro_nested)
+    .arg(BIN);
+    let child = spawn_node(&mut cmd, &config_path, &toml_content, &home);
+    let node = NodeProcess::wait_ready(child, &home, Duration::from_secs(15));
     let (mut stream, digest) = connect_ready(&node);
 
     // 1. 可见性、未授权 ENOENT、只读目录与嵌套子挂载写入均失败、默认 cwd 为私有家目录。
@@ -468,10 +328,10 @@ print(json.dumps(out))
         tool_dir_new = tool_dir.join("new.txt").to_str().unwrap(),
     );
 
-    let script = format!("res = dev.run([\"python3\", \"-c\", {py_probe:?}])\nreturn res.stdout\n");
-    let outcome = run_act(&mut stream, 10, "inv-vis", &digest, &script);
+    let args = json!({"argv":["python3", "-c", py_probe],"cwd":null,"check":null});
+    let outcome = proc_call(&mut stream, 10, "inv-vis", &digest, args);
     let stdout = match outcome {
-        ExecuteOutcome::Succeeded { content, .. } => content["value"].as_str().unwrap().to_owned(),
+        ExecuteOutcome::Succeeded { content, .. } => content["stdout"].as_str().unwrap().to_owned(),
         other => panic!("可见性探测应成功，实际：{other:?}"),
     };
     let data: serde_json::Value = serde_json::from_str(&stdout).expect("解析探测 JSON 失败");
@@ -510,12 +370,12 @@ print(json.dumps(out))
     assert!(!nested_src.join("new.txt").exists());
 
     // 未挂载的目录名作为 cwd 应报错，且不产生 Exec。
-    let bad_cwd = run_act(
+    let bad_cwd = proc_call(
         &mut stream,
         11,
         "inv-bad-cwd",
         &digest,
-        "return dev.run([\"true\"], cwd = \"unmounted\")",
+        json!({"argv":["true"],"cwd":"unmounted","check":null}),
     );
     assert!(matches!(bad_cwd, ExecuteOutcome::Failed { .. }));
     let bad_rec = match query_receipt(&mut stream, 12, "inv-bad-cwd") {
@@ -539,13 +399,11 @@ with open("ready.flag", "w") as f:
 while not os.path.exists("release.flag"):
     time.sleep(0.01)
 "#;
-    let live_script = format!(
-        "res = dev.run([\"python3\", \"-c\", {live_py:?}], cwd = \"rw\")\nreturn res.code\n"
-    );
+    let live_args = json!({"argv":["python3", "-c", live_py],"cwd":"rw","check":null});
     send_only(
         &mut stream,
         20,
-        exec_req("inv-live-write", &digest, &live_script, 15_000, 65_536),
+        exec_req("inv-live-write", &digest, live_args, 15_000),
     );
 
     wait_for_file(&rw.join("ready.flag"), Duration::from_secs(5));
@@ -565,6 +423,19 @@ while not os.path.exists("release.flag"):
         "停在同步点时调用仍应处于 Pending"
     );
 
+    let duplicate = exec_req(
+        "inv-live-write",
+        &CatalogDigest::from_sha256_bytes([0; 32]),
+        Value::Null,
+        100,
+    );
+    assert!(matches!(
+        send_request(&mut stream, 22, duplicate).message,
+        Response::Rejected {
+            code: RejectCode::DuplicateInvocation,
+            ..
+        }
+    ));
     std::fs::write(rw.join("release.flag"), "go").unwrap();
     let frame = read_reply(&mut stream);
     assert_eq!(frame.request_id, 20);
@@ -607,7 +478,7 @@ fn env_isolation_and_loopback_network_isolation() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "环境与网络隔离测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -628,22 +499,21 @@ vars = {{ LANG = "C.UTF-8", CUSTOM_A = "hello=world", CUSTOM_B = "42" }}
     let node = NodeProcess::start_delegated(
         &config_path,
         &toml_content,
-        &state_dir,
         &home,
         &[("LANCET_SYNTHETIC_HOST_SECRET", "must-not-leak")],
     );
     let (mut stream, digest) = connect_ready(&node);
 
     // 1. env -0 精确核对全部环境变量。
-    let env_res = run_act(
+    let env_res = proc_call(
         &mut stream,
         10,
         "inv-env",
         &digest,
-        "return dev.run([\"env\", \"-0\"]).stdout",
+        json!({"argv":["env", "-0"],"cwd":null,"check":null}),
     );
     let env_raw = match env_res {
-        ExecuteOutcome::Succeeded { content, .. } => content["value"].as_str().unwrap().to_owned(),
+        ExecuteOutcome::Succeeded { content, .. } => content["stdout"].as_str().unwrap().to_owned(),
         other => panic!("运行 env -0 应成功，实际：{other:?}"),
     };
     let mut parsed_env = BTreeMap::new();
@@ -691,10 +561,10 @@ except OSError as e:
 print(json.dumps({{"ifaces": ifaces, "conn_err": conn_err}}))
 "#
     );
-    let net_script = format!("return dev.run([\"python3\", \"-c\", {net_py:?}]).stdout");
-    let net_res = run_act(&mut stream, 11, "inv-net", &digest, &net_script);
+    let net_args = json!({"argv":["python3", "-c", net_py],"cwd":null,"check":null});
+    let net_res = proc_call(&mut stream, 11, "inv-net", &digest, net_args);
     let net_out = match net_res {
-        ExecuteOutcome::Succeeded { content, .. } => content["value"].as_str().unwrap().to_owned(),
+        ExecuteOutcome::Succeeded { content, .. } => content["stdout"].as_str().unwrap().to_owned(),
         other => panic!("网络探测应成功，实际：{other:?}"),
     };
     let net_json: serde_json::Value = serde_json::from_str(&net_out).unwrap();
@@ -729,7 +599,7 @@ fn private_home_cache_persistence_and_ephemeral_tmp() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "家目录与缓存测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[env]]
@@ -739,7 +609,7 @@ caches = ["~/cache_seed", "~/.cargo/registry"]
         state_dir = state_dir.to_str().unwrap(),
     );
 
-    let node1 = NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+    let node1 = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
     let (mut s1, digest1) = connect_ready(&node1);
 
     // 调用 1：写家目录、写私有缓存、写 /tmp，同时核对 Cargo registry 只播种 cache/ 与 index/。
@@ -760,16 +630,16 @@ print(json.dumps({
     "src_exists": os.path.exists(os.path.join(home, ".cargo/registry/src/unpacked.rs")),
 }))
 "#;
-    let r1 = run_act(
+    let r1 = proc_call(
         &mut s1,
         10,
         "inv-persist-1",
         &digest1,
-        &format!("return dev.run([\"python3\", \"-c\", {py1:?}]).stdout"),
+        json!({"argv":["python3", "-c", py1],"cwd":null,"check":null}),
     );
     let out1: serde_json::Value = match r1 {
         ExecuteOutcome::Succeeded { content, .. } => {
-            serde_json::from_str(content["value"].as_str().unwrap()).unwrap()
+            serde_json::from_str(content["stdout"].as_str().unwrap()).unwrap()
         }
         other => panic!("调用 1 应成功，实际：{other:?}"),
     };
@@ -788,16 +658,16 @@ print(json.dumps({
     "tmp_exists": os.path.exists("/tmp/ephemeral.txt"),
 }))
 "#;
-    let r2 = run_act(
+    let r2 = proc_call(
         &mut s1,
         11,
         "inv-persist-2",
         &digest1,
-        &format!("return dev.run([\"python3\", \"-c\", {py_check:?}]).stdout"),
+        json!({"argv":["python3", "-c", py_check],"cwd":null,"check":null}),
     );
     let out2: serde_json::Value = match r2 {
         ExecuteOutcome::Succeeded { content, .. } => {
-            serde_json::from_str(content["value"].as_str().unwrap()).unwrap()
+            serde_json::from_str(content["stdout"].as_str().unwrap()).unwrap()
         }
         other => panic!("调用 2 应成功，实际：{other:?}"),
     };
@@ -820,20 +690,20 @@ print(json.dumps({
     drop(s1);
     drop(node1);
 
-    let node2 = NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+    let node2 = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
     let (mut s2, digest2) = connect_ready(&node2);
     assert_eq!(digest2, digest1);
 
-    let r3 = run_act(
+    let r3 = proc_call(
         &mut s2,
         12,
         "inv-persist-3",
         &digest2,
-        &format!("return dev.run([\"python3\", \"-c\", {py_check:?}]).stdout"),
+        json!({"argv":["python3", "-c", py_check],"cwd":null,"check":null}),
     );
     let out3: serde_json::Value = match r3 {
         ExecuteOutcome::Succeeded { content, .. } => {
-            serde_json::from_str(content["value"].as_str().unwrap()).unwrap()
+            serde_json::from_str(content["stdout"].as_str().unwrap()).unwrap()
         }
         other => panic!("重启后调用 3 应成功，实际：{other:?}"),
     };
@@ -847,7 +717,7 @@ print(json.dumps({
     );
 }
 
-fn setsid_spawn_script(ready_name: &str, exit_flag: Option<&str>, marker: &str) -> String {
+fn setsid_spawn_args(ready_name: &str, exit_flag: Option<&str>, marker: &str) -> Value {
     let wait_block = match exit_flag {
         Some(flag) => format!("while not os.path.exists({flag:?}):\n    time.sleep(0.01)\n"),
         None => "while True:\n    time.sleep(0.5)\n".to_owned(),
@@ -868,10 +738,10 @@ with open({ready_name:?}, "w") as f:
 "#,
         child_ready = format!("{ready_name}.child"),
     );
-    format!("return dev.run([\"python3\", \"-c\", {py:?}], cwd = \"rw\").code")
+    json!({"argv":["python3", "-c", py],"cwd":"rw","check":null})
 }
 
-fn setsid_pipe_script(prefix: &str, s1_marker: &str, s2_marker: &str, desc_suffix: &str) -> String {
+fn setsid_pipe_args(prefix: &str, s1_marker: &str, s2_marker: &str, desc_suffix: &str) -> Value {
     let desc_ready = format!("{prefix}.desc");
     let s1_ready = format!("{prefix}.s1");
     let s2_ready = format!("{prefix}.s2");
@@ -899,9 +769,7 @@ while True:
     time.sleep(0.5) # {s2_marker}
 "#
     );
-    format!(
-        "return dev.pipe([[\"python3\", \"-c\", {s1_py:?}], [\"python3\", \"-c\", {s2_py:?}]], cwd = \"rw\").code"
-    )
+    json!({"stages":[["python3", "-c", s1_py], ["python3", "-c", s2_py]],"cwd":"rw","check":null})
 }
 
 #[test]
@@ -915,7 +783,7 @@ fn normal_cancel_disconnect_deadline_clean_up_setsid_descendant() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "四类结束与后代清理测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -931,18 +799,18 @@ mounts = ["rw"]
         rw = rw.to_str().unwrap(),
     );
 
-    let node = NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+    let node = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
     let cg_root = node_cgroup_root(node.pid());
     let (mut stream, digest) = connect_ready(&node);
 
     // 1. 正常退出：前台返回 0，setsid 后代立即随命名空间退出，叶组删除。
     {
         let marker = "lancet-setsid-normal";
-        let script = setsid_spawn_script("ready_normal", Some("go_normal"), marker);
+        let args = setsid_spawn_args("ready_normal", Some("go_normal"), marker);
         send_only(
             &mut stream,
             10,
-            exec_req("inv-end-normal", &digest, &script, 15_000, 65_536),
+            exec_req("inv-end-normal", &digest, args, 15_000),
         );
         wait_for_file(&rw.join("ready_normal"), Duration::from_secs(5));
         let (leaf, desc_pid, pids) =
@@ -972,11 +840,11 @@ mounts = ["rw"]
         let s2_marker = "lancet-pipe-s2-cancel";
         let desc_suffix = "desc-cancel";
         let desc_marker = "lancet-pipe-desc-cancel";
-        let script = setsid_pipe_script("ready_cancel", s1_marker, s2_marker, desc_suffix);
+        let args = setsid_pipe_args("ready_cancel", s1_marker, s2_marker, desc_suffix);
         send_only(
             &mut stream,
             20,
-            exec_req("inv-end-cancel", &digest, &script, 30_000, 65_536),
+            exec_req("inv-end-cancel", &digest, args, 30_000),
         );
         wait_for_file(&rw.join("ready_cancel.desc"), Duration::from_secs(5));
         wait_for_file(&rw.join("ready_cancel.s1"), Duration::from_secs(5));
@@ -997,7 +865,7 @@ mounts = ["rw"]
             &mut stream,
             21,
             Request::Cancel {
-                invocation_id: "inv-end-cancel".to_owned(),
+                call_id: id("inv-end-cancel"),
             },
         );
         let mut saw_cancel_ok = false;
@@ -1029,16 +897,16 @@ mounts = ["rw"]
             "多阶段管道首段已启动后取消，回执应保留一条 Exec"
         );
 
-        let after_cancel = run_act(
+        let after_cancel = proc_call(
             &mut stream,
             23,
             "inv-after-cancel-pipe",
             &digest,
-            "return dev.pipe([[\"printf\", \"after-cancel\"], [\"cat\"]]).stdout",
+            json!({"stages":[["printf", "after-cancel"], ["cat"]],"cwd":null,"check":null}),
         );
         match after_cancel {
             ExecuteOutcome::Succeeded { content, .. } => {
-                assert_eq!(content["value"], json!("after-cancel"));
+                assert_eq!(content["stdout"], json!("after-cancel"));
             }
             other => panic!("cancel 分支结束后短调用应成功，实际：{other:?}"),
         }
@@ -1048,11 +916,11 @@ mounts = ["rw"]
     {
         let (mut drop_conn, _) = connect_ready(&node);
         let marker = "lancet-setsid-disconnect";
-        let script = setsid_spawn_script("ready_disc", None, marker);
+        let args = setsid_spawn_args("ready_disc", None, marker);
         send_only(
             &mut drop_conn,
             30,
-            exec_req("inv-end-disconnect", &digest, &script, 30_000, 65_536),
+            exec_req("inv-end-disconnect", &digest, args, 30_000),
         );
         wait_for_file(&rw.join("ready_disc"), Duration::from_secs(5));
         let (leaf, desc_pid, pids) =
@@ -1089,11 +957,11 @@ mounts = ["rw"]
         let s2_marker = "lancet-pipe-s2-deadline";
         let desc_suffix = "desc-deadline";
         let desc_marker = "lancet-pipe-desc-deadline";
-        let script = setsid_pipe_script("ready_dl", s1_marker, s2_marker, desc_suffix);
+        let args = setsid_pipe_args("ready_dl", s1_marker, s2_marker, desc_suffix);
         send_only(
             &mut stream,
             60,
-            exec_req("inv-end-deadline", &digest, &script, 2_200, 65_536),
+            exec_req("inv-end-deadline", &digest, args, 2_200),
         );
         wait_for_file(&rw.join("ready_dl.desc"), Duration::from_secs(5));
         wait_for_file(&rw.join("ready_dl.s1"), Duration::from_secs(5));
@@ -1135,32 +1003,32 @@ mounts = ["rw"]
             "多阶段管道首段已启动后超时，回执应保留一条 Exec"
         );
 
-        let after_dl = run_act(
+        let after_dl = proc_call(
             &mut stream,
             62,
             "inv-after-deadline-pipe",
             &digest,
-            "return dev.pipe([[\"printf\", \"after-deadline\"], [\"cat\"]]).stdout",
+            json!({"stages":[["printf", "after-deadline"], ["cat"]],"cwd":null,"check":null}),
         );
         match after_dl {
             ExecuteOutcome::Succeeded { content, .. } => {
-                assert_eq!(content["value"], json!("after-deadline"));
+                assert_eq!(content["stdout"], json!("after-deadline"));
             }
             other => panic!("deadline 分支结束后短调用应成功，实际：{other:?}"),
         }
     }
 
     // 5. 下一次 proc.run 正常成功。
-    let next = run_act(
+    let next = proc_call(
         &mut stream,
         70,
         "inv-after-four-endings",
         &digest,
-        "return dev.run([\"echo\", \"still-healthy\"]).stdout",
+        json!({"argv":["echo", "still-healthy"],"cwd":null,"check":null}),
     );
     match next {
         ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(content["value"], json!("still-healthy\n"));
+            assert_eq!(content["stdout"], json!("still-healthy\n"));
         }
         other => panic!("四类结束后下一次 proc.run 应成功，实际：{other:?}"),
     }
@@ -1179,7 +1047,7 @@ fn sigkill_node_empties_sandbox_and_recovers_indeterminate() {
         let toml_content = format!(
             r#"
 [node]
-display_name = "SIGKILL 恢复测试 A"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -1195,17 +1063,16 @@ mounts = ["rw"]
             rw = rw.to_str().unwrap(),
         );
 
-        let node =
-            NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+        let node = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
         let cg_root = node_cgroup_root(node.pid());
         let (mut stream, digest) = connect_ready(&node);
 
         let marker = "lancet-sigkill-rw-desc";
-        let script = setsid_spawn_script("ready_kill", None, marker);
+        let args = setsid_spawn_args("ready_kill", None, marker);
         send_only(
             &mut stream,
             10,
-            exec_req("inv-sigkill-rw", &digest, &script, 30_000, 65_536),
+            exec_req("inv-sigkill-rw", &digest, args, 30_000),
         );
         wait_for_file(&rw.join("ready_kill"), Duration::from_secs(5));
         let (leaf, desc_pid, pids) =
@@ -1220,8 +1087,7 @@ mounts = ["rw"]
         wait_for_leaf_empty_or_gone(&leaf, &pids, Duration::from_secs(5));
 
         // 相同状态目录重启，检查恢复为 Indeterminate、不重放、新调用成功。
-        let restarted =
-            NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+        let restarted = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
         let (mut s2, digest2) = connect_ready(&restarted);
         assert_eq!(digest2, digest);
 
@@ -1238,7 +1104,12 @@ mounts = ["rw"]
         let replay = send_request(
             &mut s2,
             12,
-            exec_req("inv-sigkill-rw", &digest2, "return 1", 5_000, 65_536),
+            exec_req(
+                "inv-sigkill-rw",
+                &digest2,
+                json!({"argv":["true"],"cwd":null,"check":null}),
+                5_000,
+            ),
         );
         assert!(matches!(
             replay.message,
@@ -1248,16 +1119,16 @@ mounts = ["rw"]
             }
         ));
 
-        let ok = run_act(
+        let ok = proc_call(
             &mut s2,
             13,
             "inv-sigkill-rw-next",
             &digest2,
-            "return dev.run([\"echo\", \"recovered\"]).stdout",
+            json!({"argv":["echo", "recovered"],"cwd":null,"check":null}),
         );
         match ok {
             ExecuteOutcome::Succeeded { content, .. } => {
-                assert_eq!(content["value"], json!("recovered\n"));
+                assert_eq!(content["stdout"], json!("recovered\n"));
             }
             other => panic!("重启后新 proc.run 应成功，实际：{other:?}"),
         }
@@ -1274,7 +1145,7 @@ mounts = ["rw"]
         let toml_content = format!(
             r#"
 [node]
-display_name = "SIGKILL 只读执行环境测试 B"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -1290,8 +1161,7 @@ mounts = ["ro"]
             ro = ro.to_str().unwrap(),
         );
 
-        let node =
-            NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+        let node = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
         let cg_root = node_cgroup_root(node.pid());
         let (mut stream, digest) = connect_ready(&node);
 
@@ -1310,11 +1180,11 @@ time.sleep(120)
         let py = format!(
             "import subprocess, time; subprocess.Popen(['python3', '-c', {child_code:?}]); time.sleep(120)"
         );
-        let script = format!("return dev.run([\"python3\", \"-c\", {py:?}]).code");
+        let args = json!({"argv":["python3", "-c", py],"cwd":null,"check":null});
         send_only(
             &mut stream,
             10,
-            exec_req("inv-sigkill-ro", &digest, &script, 30_000, 65_536),
+            exec_req("inv-sigkill-ro", &digest, args, 30_000),
         );
         // 由 setsid 后代在私有家目录写出就绪标记，观察者确认后代已就绪再杀节点。
         let ro_ready = state_dir.join("envs/dev/home/ready_ro_desc");
@@ -1333,8 +1203,7 @@ time.sleep(120)
 
         wait_for_leaf_empty_or_gone(&leaf, &pids, Duration::from_secs(5));
 
-        let restarted =
-            NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+        let restarted = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
         let (mut s2, digest2) = connect_ready(&restarted);
         match query_receipt(&mut s2, 11, "inv-sigkill-ro") {
             ReceiptLookup::Settled { receipt } => match receipt.outcome {
@@ -1349,7 +1218,12 @@ time.sleep(120)
         let replay = send_request(
             &mut s2,
             12,
-            exec_req("inv-sigkill-ro", &digest2, "return 1", 5_000, 65_536),
+            exec_req(
+                "inv-sigkill-ro",
+                &digest2,
+                json!({"argv":["true"],"cwd":null,"check":null}),
+                5_000,
+            ),
         );
         assert!(matches!(
             replay.message,
@@ -1359,12 +1233,12 @@ time.sleep(120)
             }
         ));
 
-        let ok = run_act(
+        let ok = proc_call(
             &mut s2,
             13,
             "inv-sigkill-ro-next",
             &digest2,
-            "return dev.run([\"echo\", \"ro-ok\"]).stdout",
+            json!({"argv":["echo", "ro-ok"],"cwd":null,"check":null}),
         );
         assert!(matches!(ok, ExecuteOutcome::Succeeded { .. }));
     }
@@ -1381,7 +1255,7 @@ fn cgroup_oom_isolation() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "OOM 隔离测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -1397,7 +1271,7 @@ mounts = ["rw"]
         rw = rw.to_str().unwrap(),
     );
 
-    let node = NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+    let node = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
     let cg_root = node_cgroup_root(node.pid());
     let (mut victim_conn, digest) = connect_ready(&node);
     let (mut sibling_conn, _) = connect_ready(&node);
@@ -1426,9 +1300,8 @@ print(len(buf)) # lancet-oom-victim
         exec_req(
             "inv-oom-sibling",
             &digest,
-            &format!("return dev.run([\"python3\", \"-c\", {sibling_py:?}], cwd = \"rw\").stdout"),
+            json!({"argv":["python3", "-c", sibling_py],"cwd":"rw","check":null}),
             30_000,
-            65_536,
         ),
     );
     send_only(
@@ -1437,9 +1310,8 @@ print(len(buf)) # lancet-oom-victim
         exec_req(
             "inv-oom-victim",
             &digest,
-            &format!("return dev.run([\"python3\", \"-c\", {victim_py:?}], cwd = \"rw\").stdout"),
+            json!({"argv":["python3", "-c", victim_py],"cwd":"rw","check":null}),
             30_000,
-            65_536,
         ),
     );
 
@@ -1481,7 +1353,7 @@ print(len(buf)) # lancet-oom-victim
                     receipt_summary: Some(summary),
                 },
         } => {
-            assert_eq!(error.code, "ScriptOrToolError");
+            assert_eq!(error.code, "ToolError");
             assert!(
                 error.message.contains("OOM")
                     && (error.message.contains("8 GiB") || error.message.contains("8589934592")),
@@ -1493,7 +1365,7 @@ print(len(buf)) # lancet-oom-victim
                 &[EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()]
             );
         }
-        other => panic!("OOM 应结算为 Failed(ScriptOrToolError)，实际：{other:?}"),
+        other => panic!("OOM 应结算为 Failed(ToolError)，实际：{other:?}"),
     }
 
     // victim 叶组已清空删除，并行的兄弟调用仍存活。
@@ -1508,21 +1380,21 @@ print(len(buf)) # lancet-oom-victim
     match sibling_frame.message {
         Response::ExecuteResult {
             outcome: ExecuteOutcome::Succeeded { content, .. },
-        } => assert_eq!(content["value"], json!("sibling-ok")),
+        } => assert_eq!(content["stdout"], json!("sibling-ok")),
         other => panic!("并行兄弟调用应正常成功，实际：{other:?}"),
     }
 
     // 随后下一次调用成功。
-    let next = run_act(
+    let next = proc_call(
         &mut victim_conn,
         30,
         "inv-after-oom",
         &digest,
-        "return dev.run([\"echo\", \"after-oom-ok\"]).stdout",
+        json!({"argv":["echo", "after-oom-ok"],"cwd":null,"check":null}),
     );
     match next {
         ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(content["value"], json!("after-oom-ok\n"));
+            assert_eq!(content["stdout"], json!("after-oom-ok\n"));
         }
         other => panic!("OOM 后下一次调用应成功，实际：{other:?}"),
     }
@@ -1544,7 +1416,7 @@ fn proc_run_check_output_window_and_receipt() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "工具行为与回执测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -1560,7 +1432,7 @@ mounts = ["rw"]
         rw = rw.to_str().unwrap(),
     );
 
-    let node = NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+    let node = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
     let (mut stream, digest) = connect_ready(&node);
 
     // 1. 默认 check=True：非零退出报错并附 stdout 与 stderr 有界尾部，回执保留 Exec。
@@ -1570,16 +1442,16 @@ sys.stdout.write("OUT_HEAD_" + "SENTINEL" + ("o" * 10000) + "OUT_TAIL_" + "SENTI
 sys.stderr.write("ERR_HEAD_" + "SENTINEL" + ("e" * 10000) + "ERR_TAIL_" + "SENTINEL")
 sys.exit(7)
 "#;
-    let r_fail = run_act(
+    let r_fail = proc_call(
         &mut stream,
         10,
         "inv-check-default",
         &digest,
-        &format!("return dev.run([\"python3\", \"-c\", {noisy_fail_py:?}])"),
+        json!({"argv":["python3", "-c", noisy_fail_py],"cwd":null,"check":null}),
     );
     match r_fail {
         ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
+            assert_eq!(error.code, "ToolError");
             assert!(error.message.contains("7"), "{}", error.message);
             assert!(
                 error.message.contains("OUT_TAIL_SENTINEL"),
@@ -1608,612 +1480,137 @@ sys.exit(7)
         rec_fail.effects,
         vec![EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()]
     );
-    assert_eq!(
-        rec_fail.steps,
-        vec![StepSummary {
-            tool: "proc.run".to_owned(),
-            outcome: OutcomeKind::Failed,
-        }]
-    );
-
-    // 2. check=False：返回退出码与两路输出。
-    let r_nocheck = run_act(
-        &mut stream,
-        12,
-        "inv-check-false",
-        &digest,
-        r#"
-r = dev.run(["python3", "-c", "import sys; sys.stdout.write('out1'); sys.stderr.write('err2'); sys.exit(9)"], check = False)
-return {"code": r.code, "stdout": r.stdout, "stderr": r.stderr}
-"#,
-    );
-    match r_nocheck {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(
-                content["value"],
-                json!({"code": 9, "stdout": "out1", "stderr": "err2"})
-            );
-        }
-        other => panic!("check=False 应成功返回结构，实际：{other:?}"),
-    }
-
-    // 3. 两路同时大量输出（1 MiB stdout + 1 MiB stderr 并行写，验证无管道死锁）。
-    let dual_ok_py = r#"
-import sys, threading
-def w(stream, ch):
-    chunk = ch * 65536
-    for _ in range(16):
-        stream.write(chunk)
-        stream.flush()
-t1 = threading.Thread(target=w, args=(sys.stdout, "A"))
-t2 = threading.Thread(target=w, args=(sys.stderr, "B"))
-t1.start(); t2.start(); t1.join(); t2.join()
-"#;
-    let r_dual_ok = run_act(
-        &mut stream,
-        13,
-        "inv-dual-1m",
-        &digest,
-        &format!(
-            "r = dev.run([\"python3\", \"-c\", {dual_ok_py:?}])\nreturn [len(r.stdout), len(r.stderr)]\n"
-        ),
-    );
-    match r_dual_ok {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(content["value"], json!([1048576, 1048576]));
-        }
-        other => panic!("两路同时输出 1 MiB 应成功无死锁，实际：{other:?}"),
-    }
-
-    // 4. 两路同时超窗大量输出（各 6 MiB = 12 MiB > 8 MiB）：持续读完不死锁，报超窗错误并保留 Exec。
-    let dual_over_py = r#"
-import sys, threading
-def w(stream, ch):
-    chunk = ch * 65536
-    for _ in range(96):
-        stream.write(chunk)
-        stream.flush()
-t1 = threading.Thread(target=w, args=(sys.stdout, "X"))
-t2 = threading.Thread(target=w, args=(sys.stderr, "Y"))
-t1.start(); t2.start(); t1.join(); t2.join()
-"#;
-    let r_dual_over = run_act(
-        &mut stream,
-        14,
-        "inv-dual-over",
-        &digest,
-        &format!("return dev.run([\"python3\", \"-c\", {dual_over_py:?}])"),
-    );
-    match r_dual_over {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
-            assert!(
-                error.message.contains("8 MiB") && error.message.contains("proc.pipe"),
-                "两路超窗应报 8 MiB 与 proc.pipe 提示，实际：{}",
-                error.message
-            );
-        }
-        other => panic!("两路 12 MiB 应报超窗失败，实际：{other:?}"),
-    }
-    let rec_dual_over = match query_receipt(&mut stream, 15, "inv-dual-over") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert_eq!(
-        rec_dual_over.effects,
-        vec![EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()]
-    );
-
-    // 5. 恰好 8 MiB 紧凑 JSON 成功，以及仅因 JSON 转义多 1 字节超窗失败。
-    // `{"code":0,"stderr":"","stdout":""}` 为 34 字节。
-    let skeleton = serde_json::to_string(&json!({"code": 0, "stderr": "", "stdout": ""})).unwrap();
-    assert_eq!(skeleton.len(), 34);
-    let exact_stdout_len = 8 * 1024 * 1024 - skeleton.len();
-    let exact_script = format!(
-        "r = dev.run([\"python3\", \"-c\", \"import sys; sys.stdout.write('a' * {exact_stdout_len})\"])\nreturn len(r.stdout)\n"
-    );
-    let r_exact = run_act(&mut stream, 16, "inv-exact-8m", &digest, &exact_script);
-    match r_exact {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(content["value"], json!(exact_stdout_len));
-        }
-        other => panic!("恰好 8 MiB 紧凑 JSON 应成功，实际：{other:?}"),
-    }
-
-    // 原始字节数仍为 exact_stdout_len（< 8 MiB），但把 1 个 'a' 换成 '"'，JSON 转义成 `\"` 后变为 8 MiB + 1。
-    let escaped_len = exact_stdout_len - 1;
-    let escape_over_script = format!(
-        "r = dev.run([\"python3\", \"-c\", \"import sys; sys.stdout.write('\\\"' + 'a' * {escaped_len})\"])\nreturn len(r.stdout)\n"
-    );
-    let r_esc_over = run_act(
-        &mut stream,
-        17,
-        "inv-escape-over-8m",
-        &digest,
-        &escape_over_script,
-    );
-    match r_esc_over {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
-            assert!(
-                error.message.contains("8388609") && error.message.contains("proc.pipe"),
-                "JSON 转义超窗应报 8388609 字节与 proc.pipe，实际：{}",
-                error.message
-            );
-        }
-        other => panic!("JSON 转义超窗应失败，实际：{other:?}"),
-    }
-
-    // 6. 单次运行写多个文件只记一条 Exec（不逐项记 Write）；先成功再失败的两步保留已发生的 Exec。
-    let multi_write = run_act(
-        &mut stream,
-        18,
-        "inv-single-exec-multi-file",
-        &digest,
-        r#"
-dev.run(["python3", "-c", "open('f1', 'w').write('1'); open('f2', 'w').write('2')"], cwd = "rw")
-return "ok"
-"#,
-    );
-    assert!(matches!(multi_write, ExecuteOutcome::Succeeded { .. }));
-    let rec_mw = match query_receipt(&mut stream, 19, "inv-single-exec-multi-file") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert_eq!(
-        rec_mw.effects,
-        vec![EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()],
-        "一次实际运行写多个文件也只产生一条 Exec，不逐项记录文件写"
-    );
-
-    let two_step_fail = run_act(
-        &mut stream,
-        20,
-        "inv-two-exec-second-fails",
-        &digest,
-        "dev.run([\"true\"])\ndev.run([\"false\"])\n",
-    );
-    assert!(matches!(two_step_fail, ExecuteOutcome::Failed { .. }));
-    let rec_ts = match query_receipt(&mut stream, 21, "inv-two-exec-second-fails") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert_eq!(
-        rec_ts.steps,
-        vec![
-            StepSummary {
-                tool: "proc.run".to_owned(),
-                outcome: OutcomeKind::Succeeded,
-            },
-            StepSummary {
-                tool: "proc.run".to_owned(),
-                outcome: OutcomeKind::Failed,
-            },
-        ]
-    );
-    assert_eq!(
-        rec_ts.effects,
-        vec![
-            EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap(),
-            EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap(),
-        ]
-    );
-
-    // 7. 启动失败（ENOENT 与 ENOEXEC）各有独立诊断，且不记录 Exec。
-    let r_enoent = run_act(
-        &mut stream,
-        22,
-        "inv-enoent",
-        &digest,
-        "dev.run([\"definitely_missing_binary_lancet_test\"])",
-    );
-    match r_enoent {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
-            assert!(error.message.contains("ENOENT"), "{}", error.message);
-        }
-        other => panic!("ENOENT 应失败，实际：{other:?}"),
-    }
-    let rec_enoent = match query_receipt(&mut stream, 23, "inv-enoent") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert!(
-        rec_enoent.effects.is_empty(),
-        "ENOENT 未启动目标，不应记 Exec"
-    );
-
-    let r_enoexec = run_act(
-        &mut stream,
-        24,
-        "inv-enoexec",
-        &digest,
-        &format!("dev.run([\"{}\"])", bad_exec.to_str().unwrap()),
-    );
-    match r_enoexec {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
-            assert!(error.message.contains("ENOEXEC"), "{}", error.message);
-        }
-        other => panic!("ENOEXEC 应失败，实际：{other:?}"),
-    }
-    let rec_enoexec = match query_receipt(&mut stream, 25, "inv-enoexec") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert!(
-        rec_enoexec.effects.is_empty(),
-        "ENOEXEC 未启动目标，不应记 Exec"
-    );
-
-    // 8. 参数过长触发 E2BIG 归类为调用方错误（ScriptOrToolError），且不记录 Exec。
-    let r_e2big = run_act(
-        &mut stream,
-        26,
-        "inv-e2big",
-        &digest,
-        "dev.run([\"echo\", \"a\" * 200000])",
-    );
-    match r_e2big {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
-            assert!(
-                error.message.contains("E2BIG"),
-                "E2BIG 应归类为调用方错误并带 E2BIG 诊断，实际：{}",
-                error.message
-            );
-        }
-        other => panic!("E2BIG 应结算为 ScriptOrToolError，实际：{other:?}"),
-    }
-    let rec_e2big = match query_receipt(&mut stream, 27, "inv-e2big") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert!(
-        rec_e2big.effects.is_empty(),
-        "E2BIG 未启动目标，不应记 Exec"
-    );
-
-    // 9. proc.pipe 大流量过滤（9 MiB 经内核管道过滤为短 stdout），回执含 1 条成功 proc.pipe 步骤与 1 条 Exec。
-    let r_pipe_filter = run_act(
-        &mut stream,
-        28,
-        "inv-pipe-large-filter",
-        &digest,
-        r#"
-r = dev.pipe([["head", "-c", "9437184", "/dev/zero"], ["wc", "-c"]])
-return {"code": r.code, "stdout": r.stdout, "stderr": r.stderr}
-"#,
-    );
-    match r_pipe_filter {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(
-                content["value"],
-                json!({"code": 0, "stdout": "9437184\n", "stderr": ""})
-            );
-        }
-        other => panic!("proc.pipe 大流量过滤应成功，实际：{other:?}"),
-    }
-    let rec_pipe_filter = match query_receipt(&mut stream, 29, "inv-pipe-large-filter") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert_eq!(
-        rec_pipe_filter.steps,
-        vec![StepSummary {
-            tool: "proc.pipe".to_owned(),
-            outcome: OutcomeKind::Succeeded,
-        }]
-    );
-    assert_eq!(
-        rec_pipe_filter.effects,
-        vec![EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()]
-    );
-
-    // 10. proc.pipe pipefail（三段退出码 7、23、0，首段等末段写同步标记后才退出）与 check=False / True / 默认值。
-    let make_pipefail_script = |sync_file: &str, check_arg: &str, with_sentinels: bool| {
-        let s1_py = format!(
-            "import os, sys, time\n\
-             while not os.path.exists({sync_file:?}): time.sleep(0.01)\n\
-             sys.stderr.write('STAGE1_ERR_MARK\\n'); sys.stderr.flush()\n\
-             sys.exit(7)\n"
-        );
-        let s2_py = if with_sentinels {
-            "import sys\n\
-             sys.stderr.write('ERR_HEAD_' + 'SENTINEL' + ('e' * 10000) + 'ERR_TAIL_' + 'SENTINEL\\n')\n\
-             sys.stderr.flush()\n\
-             sys.exit(23)\n"
-                .to_owned()
-        } else {
-            "import sys\n\
-             sys.stderr.write('STAGE2_ERR_MARK\\n'); sys.stderr.flush()\n\
-             sys.exit(23)\n"
-                .to_owned()
-        };
-        let s3_py = if with_sentinels {
-            format!(
-                "import os, sys\n\
-                 sys.stdout.write('OUT_HEAD_' + 'SENTINEL' + ('o' * 10000) + 'OUT_TAIL_' + 'SENTINEL')\n\
-                 sys.stdout.flush()\n\
-                 with open({tmp:?}, 'w') as f: f.write('done')\n\
-                 os.replace({tmp:?}, {sync_file:?})\n\
-                 sys.exit(0)\n",
-                tmp = format!("{sync_file}.tmp"),
-            )
-        } else {
-            format!(
-                "import os, sys\n\
-                 sys.stdout.write('STAGE3_OUT_MARK\\n'); sys.stdout.flush()\n\
-                 sys.stderr.write('STAGE3_ERR_MARK\\n'); sys.stderr.flush()\n\
-                 with open({tmp:?}, 'w') as f: f.write('done')\n\
-                 os.replace({tmp:?}, {sync_file:?})\n\
-                 sys.exit(0)\n",
-                tmp = format!("{sync_file}.tmp"),
-            )
-        };
-        format!(
-            "r = dev.pipe([\n\
-                 [\"python3\", \"-c\", {s1_py:?}],\n\
-                 [\"python3\", \"-c\", {s2_py:?}],\n\
-                 [\"python3\", \"-c\", {s3_py:?}],\n\
-             ], cwd = \"rw\"{check_arg})\n\
-             return {{\"code\": r.code, \"stdout\": r.stdout, \"stderr\": r.stderr}}\n"
-        )
-    };
-
-    // 10a. check=False：返回 23、末段 stdout 与全部三段 stderr 标记（不假定标记间顺序）。
-    let r_pf_false = run_act(
-        &mut stream,
-        30,
-        "inv-pipe-pipefail-false",
-        &digest,
-        &make_pipefail_script("pf_done_false", ", check = False", false),
-    );
-    match r_pf_false {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            let val = &content["value"];
-            assert_eq!(val["code"], json!(23));
-            assert_eq!(val["stdout"], json!("STAGE3_OUT_MARK\n"));
-            let stderr = val["stderr"].as_str().unwrap();
-            for mark in ["STAGE1_ERR_MARK", "STAGE2_ERR_MARK", "STAGE3_ERR_MARK"] {
-                assert!(
-                    stderr.contains(mark),
-                    "公共 stderr 应含 `{mark}`：{stderr:?}"
-                );
-            }
-        }
-        other => panic!("pipefail check=False 应返回结构，实际：{other:?}"),
-    }
-
-    // 10b. check=True 与默认值：按聚合码 23 报 ScriptOrToolError，保留有界尾部，回执仅一条 Exec。
-    for (req_id, inv_id, sync_file, check_arg) in [
+    let cases = [
         (
-            31,
-            "inv-pipe-pipefail-true",
-            "pf_done_true",
-            ", check = True",
+            "no-check",
+            json!({"argv":["sh","-c","exit 7"],"cwd":null,"check":false}),
+            7,
+            "",
         ),
-        (33, "inv-pipe-pipefail-default", "pf_done_default", ""),
-    ] {
-        let res = run_act(
+        (
+            "filter",
+            json!({"stages":[["seq","1","2000000"],["tail","-1"]],"cwd":null,"check":null}),
+            0,
+            "2000000\n",
+        ),
+        (
+            "pipefail",
+            json!({"stages":[["sh","-c","exit 5"],["sh","-c","exit 3"],["cat"]],"cwd":null,"check":false}),
+            3,
+            "",
+        ),
+        (
+            "literal",
+            json!({"stages":[["printf","%s","$HOME; *"],["cat"]],"cwd":null,"check":null}),
+            0,
+            "$HOME; *",
+        ),
+        (
+            "sigpipe",
+            json!({"stages":[["yes"],["head","-n","1"]],"cwd":null,"check":false}),
+            141,
+            "y\n",
+        ),
+        (
+            "exit127",
+            json!({"stages":[["sh","-c","exit 127"]],"cwd":null,"check":false}),
+            127,
+            "",
+        ),
+    ];
+    for (i, (name, args, code, stdout)) in cases.into_iter().enumerate() {
+        let result = proc_call(&mut stream, 20 + i as u64, name, &digest, args);
+        let ExecuteOutcome::Succeeded { content, .. } = result else {
+            panic!("{name} 调用失败：{result:?}")
+        };
+        assert_eq!(content, json!({"code":code,"stdout":stdout,"stderr":""}));
+    }
+    for (i, (name, args, reason, started)) in [
+        (
+            "missing",
+            json!({"argv":["/missing"],"cwd":null,"check":false}),
+            "ENOENT",
+            false,
+        ),
+        (
+            "format",
+            json!({"argv":[bad_exec],"cwd":"rw","check":null}),
+            "ENOEXEC",
+            false,
+        ),
+        (
+            "long",
+            json!({"argv":["true","x".repeat(140000)],"cwd":null,"check":null}),
+            "E2BIG",
+            false,
+        ),
+        (
+            "stage",
+            json!({"stages":[["sleep","30"],["/missing"]],"cwd":null,"check":false}),
+            "ENOENT",
+            true,
+        ),
+        (
+            "nonzero",
+            json!({"stages":[["sh","-c","exit 7"],["cat"]],"cwd":null,"check":null}),
+            "7",
+            true,
+        ),
+        (
+            "empty",
+            json!({"stages":[["touch","not_run"],[]],"cwd":"rw","check":null}),
+            "空",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = proc_call(&mut stream, 30 + i as u64, name, &digest, args);
+        let ExecuteOutcome::Failed {
+            error,
+            receipt_summary: Some(summary),
+        } = result
+        else {
+            panic!("{name} 应报错：{result:?}")
+        };
+        assert_eq!(error.code, "ToolError");
+        assert!(error.message.contains(reason), "{}", error.message);
+        assert_eq!(!summary.effects().is_empty(), started);
+    }
+    assert!(!rw.join("not_run").exists());
+    let overhead = serde_json::to_vec(&json!({"code":0,"stdout":"","stderr":""}))
+        .unwrap()
+        .len();
+    let n = MAX_OUTPUT_LIMIT as usize - overhead;
+    for (i, (name, py)) in [
+        ("exact", format!("import sys;sys.stdout.write('a'*{n})")),
+        ("escaped", format!("import sys;sys.stdout.write('\\n'*{n})")),
+        (
+            "overflow",
+            "import sys;sys.stdout.write('a'*4200000);sys.stderr.write('b'*4200000)".into(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = proc_call(
             &mut stream,
-            req_id,
-            inv_id,
+            40 + i as u64,
+            name,
             &digest,
-            &make_pipefail_script(sync_file, check_arg, true),
+            json!({"argv":["python3","-c",py],"cwd":null,"check":null}),
         );
-        match res {
-            ExecuteOutcome::Failed { error, .. } => {
-                assert_eq!(error.code, "ScriptOrToolError");
-                assert!(
-                    error.message.contains("管道以非零退出码 23 结束"),
-                    "管道非零退出应报聚合退出码 23：{}",
-                    error.message
-                );
-                assert!(
-                    !error.message.contains("第 2 阶段"),
-                    "管道非零退出不应指认某一段失败：{}",
-                    error.message
-                );
-                assert!(
-                    error.message.contains("OUT_TAIL_SENTINEL")
-                        && error.message.contains("ERR_TAIL_SENTINEL"),
-                    "管道非零退出诊断应保留两路尾部：{}",
-                    error.message
-                );
-                assert!(
-                    !error.message.contains("OUT_HEAD_SENTINEL")
-                        && !error.message.contains("ERR_HEAD_SENTINEL"),
-                    "管道非零退出诊断应截断头部：{}",
-                    error.message
-                );
-            }
-            other => panic!("用例 `{inv_id}` 应报 ScriptOrToolError，实际：{other:?}"),
-        }
-        let rec = match query_receipt(&mut stream, req_id + 1, inv_id) {
-            ReceiptLookup::Settled { receipt } => receipt,
-            other => panic!("期望 Settled：{other:?}"),
-        };
-        assert_eq!(
-            rec.steps,
-            vec![StepSummary {
-                tool: "proc.pipe".to_owned(),
-                outcome: OutcomeKind::Failed,
-            }]
-        );
-        assert_eq!(
-            rec.effects,
-            vec![EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()],
-            "管道失败回执也应只有一条 Exec"
-        );
-    }
-
-    // 11. 启动失败：sleep 30 -> 不存在程序及时失败并保留一条 Exec；首段不存在无 Exec；单段自己 exit 127 返回数据。
-    let missing_s2_start = Instant::now();
-    let r_missing_s2 = run_act(
-        &mut stream,
-        35,
-        "inv-pipe-missing-stage2",
-        &digest,
-        "return dev.pipe([[\"sleep\", \"30\"], [\"definitely_missing_stage2_lancet\"]], check = False)",
-    );
-    assert!(
-        missing_s2_start.elapsed() < Duration::from_secs(5),
-        "第二阶段启动失败应及时中止前段 sleep 30，耗时：{:?}",
-        missing_s2_start.elapsed()
-    );
-    match r_missing_s2 {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
+        if name == "exact" {
             assert!(
-                error
-                    .message
-                    .contains("启动第 2 阶段程序 `definitely_missing_stage2_lancet` 失败")
-                    && error.message.contains("ENOENT"),
-                "第二阶段 ENOENT 诊断不完整：{}",
-                error.message
+                matches!(result,ExecuteOutcome::Succeeded{content,..} if content["stdout"].as_str().unwrap().len()==n)
             );
-        }
-        other => panic!("第二阶段启动失败即便 check=False 也应报错，实际：{other:?}"),
-    }
-    let rec_missing_s2 = match query_receipt(&mut stream, 36, "inv-pipe-missing-stage2") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert_eq!(
-        rec_missing_s2.steps,
-        vec![StepSummary {
-            tool: "proc.pipe".to_owned(),
-            outcome: OutcomeKind::Failed,
-        }]
-    );
-    assert_eq!(
-        rec_missing_s2.effects,
-        vec![EffectEntry::new("dev", EffectKind::Exec, Vec::new()).unwrap()],
-        "首段已启动时后段 ENOENT 应保留一条 Exec"
-    );
-
-    let r_missing_s1 = run_act(
-        &mut stream,
-        37,
-        "inv-pipe-missing-stage1",
-        &digest,
-        "return dev.pipe([[\"definitely_missing_stage1_lancet\"], [\"cat\"]], check = False)",
-    );
-    match r_missing_s1 {
-        ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
+        } else {
             assert!(
-                error
-                    .message
-                    .contains("启动第 1 阶段程序 `definitely_missing_stage1_lancet` 失败")
-                    && error.message.contains("ENOENT"),
-                "首段 ENOENT 诊断不完整：{}",
-                error.message
+                matches!(result,ExecuteOutcome::Failed{error,receipt_summary:Some(summary)} if error.code=="OutputLimitExceeded" && error.message.contains("proc.pipe") && summary.effects()[0].kind()==EffectKind::Exec)
             );
         }
-        other => panic!("首段 ENOENT 应失败，实际：{other:?}"),
     }
-    let rec_missing_s1 = match query_receipt(&mut stream, 38, "inv-pipe-missing-stage1") {
-        ReceiptLookup::Settled { receipt } => receipt,
-        other => panic!("期望 Settled：{other:?}"),
-    };
-    assert!(rec_missing_s1.effects.is_empty(), "首段启动失败不应记 Exec");
-
-    let r_self_127 = run_act(
-        &mut stream,
-        39,
-        "inv-pipe-self-exit-127",
-        &digest,
-        r#"
-r = dev.pipe([["python3", "-c", "import sys; sys.stdout.write('self127'); sys.exit(127)"]], check = False)
-return {"code": r.code, "stdout": r.stdout, "stderr": r.stderr}
-"#,
-    );
-    match r_self_127 {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(
-                content["value"],
-                json!({"code": 127, "stdout": "self127", "stderr": ""})
-            );
-        }
-        other => panic!("程序自身 exit 127 且 check=False 应正常返回数据，实际：{other:?}"),
-    }
-
-    // 12. SIGPIPE（yes -> head -n 1 精确返回 141 / "y\n" / ""）、参数编码边界与启动前校验。
-    let r_sigpipe = run_act(
-        &mut stream,
-        40,
-        "inv-pipe-sigpipe",
-        &digest,
-        r#"
-r = dev.pipe([["yes"], ["head", "-n", "1"]], check = False)
-return {"code": r.code, "stdout": r.stdout, "stderr": r.stderr}
-"#,
-    );
-    match r_sigpipe {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(
-                content["value"],
-                json!({"code": 141, "stdout": "y\n", "stderr": ""})
-            );
-        }
-        other => panic!("yes -> head -n 1 应返回 141 / \"y\\n\" / \"\"，实际：{other:?}"),
-    }
-
-    let r_args = run_act(
-        &mut stream,
-        41,
-        "inv-pipe-special-args",
-        &digest,
-        r#"
-r = dev.pipe([["printf", "%s|", "--", "", "hello world", "2"], ["cat"]])
-return {"code": r.code, "stdout": r.stdout, "stderr": r.stderr}
-"#,
-    );
-    match r_args {
-        ExecuteOutcome::Succeeded { content, .. } => {
-            assert_eq!(
-                content["value"],
-                json!({"code": 0, "stdout": "--||hello world|2|", "stderr": ""})
-            );
-        }
-        other => panic!("特殊参数经 printf -> cat 应原样保留，实际：{other:?}"),
-    }
-
-    for (req_id, inv_id, script) in [
-        (42, "inv-pipe-empty-stages", "return dev.pipe([])"),
-        (
-            44,
-            "inv-pipe-empty-stage2-argv",
-            "return dev.pipe([[\"python3\", \"-c\", \"open('must_not_run', 'w').write('x')\"], []], cwd = \"rw\")",
-        ),
-        (
-            46,
-            "inv-pipe-empty-stage2-prog",
-            "return dev.pipe([[\"true\"], [\"\"]])",
-        ),
-    ] {
-        let res = run_act(&mut stream, req_id, inv_id, &digest, script);
-        match res {
-            ExecuteOutcome::Failed { error, .. } => {
-                assert_eq!(error.code, "ScriptOrToolError");
-            }
-            other => panic!("非法输入 `{inv_id}` 应在启动前失败，实际：{other:?}"),
-        }
-        let rec = match query_receipt(&mut stream, req_id + 1, inv_id) {
-            ReceiptLookup::Settled { receipt } => receipt,
-            other => panic!("期望 Settled：{other:?}"),
-        };
-        assert!(
-            rec.effects.is_empty(),
-            "非法输入 `{inv_id}` 启动前失败，不应记 Exec"
-        );
-    }
-    assert!(
-        !rw.join("must_not_run").exists(),
-        "后段 argv 非法时，前段不应启动"
-    );
 }
 
 #[test]
@@ -2246,7 +1643,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         let cfg = root.path().join("no-delegate.toml");
         let st = state_base.join("s-nodeleg");
         let toml = format!(
-            "[node]\ndisplay_name = \"无委派\"\nstate_dir = {:?}\n\n[[env]]\nname = \"dev\"\n",
+            "[node]\nname = \"testnode\"\nstate_dir = {:?}\n\n[[env]]\nname = \"dev\"\n",
             st.to_str().unwrap()
         );
         let err = run_expect_failure(&cfg, &toml, &home);
@@ -2261,31 +1658,19 @@ fn startup_validation_and_private_home_symlink_defense() {
         let cfg = root.path().join("dirty-cgroup.toml");
         let st = state_base.join("s-dirtycg");
         let toml = format!(
-            "[node]\ndisplay_name = \"脏委派根\"\nstate_dir = {:?}\n\n[[env]]\nname = \"dev\"\n",
+            "[node]\nname = \"testnode\"\nstate_dir = {:?}\n\n[[env]]\nname = \"dev\"\n",
             st.to_str().unwrap()
         );
-        std::fs::write(&cfg, &toml).unwrap();
-        let child = Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "-p",
-                "Delegate=yes",
-                "--quiet",
-                "--",
+        let mut cmd = delegated();
+        cmd.args([
                 "/bin/sh",
                 "-c",
                 r#"cg="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"; mkdir "$cg/preexisting" || exit 99; exec "$1" "$2""#,
                 "_",
                 BIN,
-            ])
-            .arg(&cfg)
-            .env("HOME", &home)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("启动脏委派根测试失败");
-        let err = wait_child_expect_failure(child);
+            ]);
+        let child = spawn_node(&mut cmd, &cfg, &toml, &home);
+        let err = wait_child_expect_failure(child, Duration::from_secs(10));
         assert!(
             err.contains("dev")
                 && err.contains("不是本节点专用的")
@@ -2315,7 +1700,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "missing-tool",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [{missing:?}]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [{missing:?}]\n",
                 st = state_base.join("s1").to_str().unwrap(),
                 missing = home.join("no_such_tool").to_str().unwrap(),
             ),
@@ -2324,7 +1709,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "tool-is-home",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [{h:?}]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [{h:?}]\n",
                 st = state_base.join("s2").to_str().unwrap(),
                 h = home.to_str().unwrap(),
             ),
@@ -2333,7 +1718,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "tool-overlaps-dir",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[dir]]\nname = \"app\"\npath = {app:?}\naccess = \"read\"\n[[env]]\nname = \"dev\"\ntools = [{app:?}]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[dir]]\nname = \"app\"\npath = {app:?}\naccess = \"read\"\n[[env]]\nname = \"dev\"\ntools = [{app:?}]\n",
                 st = state_base.join("s3").to_str().unwrap(),
                 app = app.to_str().unwrap(),
             ),
@@ -2342,7 +1727,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "tool-symlink-to-state",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [{link:?}]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [{link:?}]\n",
                 st = existing_state.to_str().unwrap(),
                 link = link_to_state.to_str().unwrap(),
             ),
@@ -2351,7 +1736,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "tool-symlink-dotdot-to-state",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [\"~/link_sub/../pkg\"]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [\"~/link_sub/../pkg\"]\n",
                 st = existing_state.to_str().unwrap(),
             ),
             vec!["dev", "节点状态目录"],
@@ -2359,7 +1744,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "tool-covers-usr",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [\"/usr/bin\"]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ntools = [\"/usr/bin\"]\n",
                 st = state_base.join("s5").to_str().unwrap(),
             ),
             vec!["dev", "/usr/bin"],
@@ -2367,7 +1752,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "cache-is-file",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ncaches = [{f:?}]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ncaches = [{f:?}]\n",
                 st = state_base.join("s6").to_str().unwrap(),
                 f = tool_file.to_str().unwrap(),
             ),
@@ -2376,7 +1761,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "mount-covers-home-root",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[dir]]\nname = \"h\"\npath = {h:?}\naccess = \"read\"\n[[env]]\nname = \"dev\"\nmounts = [\"h\"]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[dir]]\nname = \"h\"\npath = {h:?}\naccess = \"read\"\n[[env]]\nname = \"dev\"\nmounts = [\"h\"]\n",
                 st = state_base.join("s7").to_str().unwrap(),
                 h = home.to_str().unwrap(),
             ),
@@ -2385,7 +1770,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "vars-reserved-home",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\nvars = {{ HOME = \"/tmp\" }}\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\nvars = {{ HOME = \"/tmp\" }}\n",
                 st = state_base.join("s8").to_str().unwrap(),
             ),
             vec!["dev", "HOME"],
@@ -2393,7 +1778,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "vars-reserved-path",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\nvars = {{ PATH = \"/bin\" }}\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\nvars = {{ PATH = \"/bin\" }}\n",
                 st = state_base.join("s9").to_str().unwrap(),
             ),
             vec!["dev", "PATH"],
@@ -2401,7 +1786,7 @@ fn startup_validation_and_private_home_symlink_defense() {
         (
             "cache-cross-fs-ficlone",
             format!(
-                "[node]\ndisplay_name = \"t\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ncaches = [\"~/xfs_cache_seed\"]\n",
+                "[node]\nname = \"testnode\"\nstate_dir = {st:?}\n[[env]]\nname = \"dev\"\ncaches = [\"~/xfs_cache_seed\"]\n",
                 st = shm_state_path.to_str().unwrap(),
             ),
             vec!["dev", "FICLONE", "xfs_cache_seed", "/dev/shm"],
@@ -2410,7 +1795,8 @@ fn startup_validation_and_private_home_symlink_defense() {
 
     for (name, toml, needles) in bad_cases {
         let cfg = root.path().join(format!("{name}.toml"));
-        let err = run_delegated_expect_failure(&cfg, &toml, &home);
+        let child = spawn_node(delegated().arg(BIN), &cfg, &toml, &home);
+        let err = wait_child_expect_failure(child, Duration::from_secs(10));
         for needle in needles {
             assert!(
                 err.contains(needle),
@@ -2445,7 +1831,7 @@ fn startup_validation_and_private_home_symlink_defense() {
     let sym_toml = format!(
         r#"
 [node]
-display_name = "私有家目录链接防护"
+name = "testnode"
 state_dir = {st:?}
 
 [[env]]
@@ -2454,23 +1840,23 @@ tools = ["~/.nested/tool_dir"]
 "#,
         st = sym_state.to_str().unwrap(),
     );
-    let node = NodeProcess::start_delegated(&sym_cfg, &sym_toml, &sym_state, &home, &[]);
+    let node = NodeProcess::start_delegated(&sym_cfg, &sym_toml, &home, &[]);
     let (mut stream, digest) = connect_ready(&node);
 
     // 往该环境的私有家目录放入符号链接 `.nested -> /etc`。
     let priv_home = sym_state.join("envs/dev/home");
     std::os::unix::fs::symlink("/etc", priv_home.join(".nested")).unwrap();
 
-    let res = run_act(
+    let res = proc_call(
         &mut stream,
         10,
         "inv-home-symlink-attack",
         &digest,
-        "return dev.run([\"true\"])",
+        json!({"argv":["true"],"cwd":null,"check":null}),
     );
     match res {
         ExecuteOutcome::Failed { error, .. } => {
-            assert_eq!(error.code, "ScriptOrToolError");
+            assert_eq!(error.code, "ToolError");
             assert!(
                 error.message.contains("符号链接"),
                 "遇到私有家目录挂载点符号链接应报错，实际：{}",

@@ -20,15 +20,15 @@
 
 ## 工具清单
 
-| 目录 / Crate | 导出接口 | 脚本工具名 |
+| 目录 / Crate | 导出接口 | 句柄种类与操作方法 |
 | --- | --- | --- |
-| `fs-read/`（`lancet-fs-read`） | `lancet:fs-read/fs@0.1.0` | `fs.read` |
-| `fs-list/`（`lancet-fs-list`） | `lancet:fs-list/fs@0.1.0` | `fs.list` |
-| `fs-search/`（`lancet-fs-search`） | `lancet:fs-search/fs@0.1.0` | `fs.search` |
-| `fs-write/`（`lancet-fs-write`） | `lancet:fs-write/fs@0.1.0` | `fs.write` |
-| `fs-edit/`（`lancet-fs-edit`） | `lancet:fs-edit/fs@0.1.0` | `fs.edit` |
-| `proc-run/`（`lancet-proc-run`） | `lancet:proc-run/proc@0.1.0` | `proc.run` |
-| `proc-pipe/`（`lancet-proc-pipe`） | `lancet:proc-pipe/proc@0.1.0` | `proc.pipe` |
+| `fs-read/`（`lancet-fs-read`） | `lancet:fs-read/fs@0.1.0` | `ReadDir`、`WriteDir`：`read` |
+| `fs-list/`（`lancet-fs-list`） | `lancet:fs-list/fs@0.1.0` | `ReadDir`、`WriteDir`：`list` |
+| `fs-search/`（`lancet-fs-search`） | `lancet:fs-search/fs@0.1.0` | `ReadDir`、`WriteDir`：`search` |
+| `fs-write/`（`lancet-fs-write`） | `lancet:fs-write/fs@0.1.0` | `WriteDir`：`write` |
+| `fs-edit/`（`lancet-fs-edit`） | `lancet:fs-edit/fs@0.1.0` | `WriteDir`：`edit` |
+| `proc-run/`（`lancet-proc-run`） | `lancet:proc-run/proc@0.1.0` | `ExecEnv`：`run` |
+| `proc-pipe/`（`lancet-proc-pipe`） | `lancet:proc-pipe/proc@0.1.0` | `ExecEnv`：`pipe` |
 
 ## 验证命令
 

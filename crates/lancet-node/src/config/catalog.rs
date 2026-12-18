@@ -1,91 +1,108 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 由配置推出环境简述、`seam` 边集、`tools` 与 `catalog_digest` 的唯一构造入口。
-
+//! 从启动配置与内嵌工具构造静态目录。
+use super::{DirAccess, LoadedConfig};
+use anyhow::Context as _;
+use lancet_node::{decl::HandleKind, dispatch::ComponentArtifact};
+use lattice_cxp::{
+    Catalog, EnvironmentSummary, Handle, Mode, OpDecl, Seam, SeamDirection, SeamPolicy,
+    catalog_digest,
+};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Context as _;
-use lancet_protocol::{
-    CatalogDigest, EffectKind, EnvironmentSummary, Handle, Mode, Seam, SeamDirection, SeamPolicy,
-    ToolSpec, catalog_digest,
-};
-use lancet_tool_decl::{CoEffectItem, EffectItem, HandleKind, ToolDecl, WitType};
-use serde::Serialize;
-use serde_json::json;
-
-use super::{Config, DirAccess, DirConfig, EgressConfig, EnvConfig};
-
-#[derive(Serialize)]
-struct Authorization<'a> {
-    dir: &'a [DirConfig],
-    env: &'a [EnvConfig],
-    egress: &'a [EgressConfig],
-}
-
-/// 节点目录：环境简述、`tools` 声明与规范摘要。
-pub struct Catalog {
-    pub summary: EnvironmentSummary,
-    pub tools: Vec<ToolSpec>,
-    pub digest: CatalogDigest,
-}
-
-/// 由解析后的配置、`act` 类型存根与工具声明构造节点目录（唯一构造入口）。
 pub fn build(
-    config: &Config,
-    act_description: String,
-    tool_decls: &[ToolDecl],
+    loaded: &LoadedConfig,
+    artifacts: &[ComponentArtifact<'_>],
 ) -> anyhow::Result<Catalog> {
-    let (read_dir_modes, read_dir_effects) =
-        summarize_handle_usage(HandleKind::ReadDir, tool_decls);
-    let (write_dir_modes, write_dir_effects) =
-        summarize_handle_usage(HandleKind::WriteDir, tool_decls);
-    let (exec_env_modes, exec_env_effects) =
-        summarize_handle_usage(HandleKind::ExecEnv, tool_decls);
+    let config = &loaded.config;
+    let tools = artifacts.iter().flat_map(|a| &a.decls);
+    let mut seen = BTreeSet::new();
+    let records = tools
+        .clone()
+        .flat_map(|tool| &tool.records)
+        .filter(|record| seen.insert(&record.name))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut ops = Vec::new();
+    let mut usage = BTreeMap::new();
+    for kind in HandleKind::ALL {
+        let mut modes = BTreeSet::new();
+        let mut effects = BTreeSet::new();
+        for tool in tools.clone().filter(|t| t.handle_kind.accepts(kind)) {
+            let op = OpDecl {
+                handle_kind: kind.class_name().to_owned(),
+                method: tool.method.clone(),
+                docs: tool.docs.clone(),
+                params: tool.params.clone(),
+                returns: tool.returns.clone(),
+                effects: tool.handle_kind.declared_effects(),
+            };
+            effects.extend(op.effects.iter().copied());
+            match tool.handle_kind {
+                HandleKind::ReadDir => {
+                    modes.insert(Mode::Read);
+                }
+                HandleKind::WriteDir => {
+                    modes.insert(Mode::ReadWrite);
+                }
+                _ => {}
+            }
+            ops.push(op);
+        }
+        usage.insert(
+            kind.class_name(),
+            (
+                modes.into_iter().collect::<Vec<_>>(),
+                effects.into_iter().collect::<Vec<_>>(),
+            ),
+        );
+    }
+    let handle = |name: &str, kind: HandleKind, path, attributes| {
+        let (modes, effects) = usage[kind.class_name()].clone();
+        Handle {
+            name: name.to_owned(),
+            kind: kind.class_name().to_owned(),
+            effects,
+            modes,
+            path,
+            attributes,
+        }
+    };
     let mut handles = Vec::with_capacity(config.dir.len() + config.env.len() + config.egress.len());
 
     for dir in &config.dir {
-        let (kind, modes, effects) = match dir.access {
-            DirAccess::Read => ("ReadDir", read_dir_modes.clone(), read_dir_effects.clone()),
-            DirAccess::Write => (
-                "WriteDir",
-                write_dir_modes.clone(),
-                write_dir_effects.clone(),
-            ),
+        let kind = match dir.access {
+            DirAccess::Read => HandleKind::ReadDir,
+            DirAccess::Write => HandleKind::WriteDir,
         };
-        handles.push(Handle {
-            name: dir.name.clone(),
-            kind: kind.to_owned(),
-            effects,
-            modes,
-            attributes: BTreeMap::new(),
-        });
+        handles.push(handle(
+            &dir.name,
+            kind,
+            Some(dir.path.clone()),
+            BTreeMap::new(),
+        ));
     }
-
     for env in &config.env {
-        // `tools` 由 UTF-8 的配置字符串与 HOME 展开而来，序列化不会失败。
-        handles.push(Handle {
-            name: env.name.clone(),
-            kind: "ExecEnv".to_owned(),
-            effects: exec_env_effects.clone(),
-            modes: exec_env_modes.clone(),
-            attributes: BTreeMap::from([
-                ("mounts".to_owned(), json!(env.mounts)),
-                ("tools".to_owned(), json!(env.tools)),
+        handles.push(handle(
+            &env.name,
+            HandleKind::ExecEnv,
+            None,
+            BTreeMap::from([
+                ("mounts".into(), json!(env.mounts)),
+                ("tools".into(), json!(env.tools)),
             ]),
-        });
+        ));
     }
-
     for egress in &config.egress {
-        handles.push(Handle {
-            name: egress.name.clone(),
-            kind: "Egress".to_owned(),
-            effects: Vec::new(),
-            modes: Vec::new(),
-            attributes: BTreeMap::from([("hosts".to_owned(), json!(egress.hosts))]),
-        });
+        handles.push(handle(
+            &egress.name,
+            HandleKind::Egress,
+            None,
+            BTreeMap::from([("hosts".into(), json!(egress.hosts))]),
+        ));
     }
-
     let mut seams = Vec::new();
     for env in &config.env {
         for dir in &config.dir {
@@ -119,75 +136,8 @@ pub fn build(
     }
 
     let summary = EnvironmentSummary::new(handles, seams).context("构造环境简述失败")?;
-    let tools = vec![ToolSpec {
-        name: "act".to_owned(),
-        description: act_description,
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "script": { "type": "string" }
-            },
-            "required": ["script"],
-            "additionalProperties": false
-        }),
-        effects: Vec::new(),
-        coeffects: Vec::new(),
-    }];
-    let authorization = serde_json::to_value(Authorization {
-        dir: &config.dir,
-        env: &config.env,
-        egress: &config.egress,
-    })
-    .context("序列化授权配置失败")?;
-    let digest = catalog_digest(&tools, &summary, &authorization);
-
-    Ok(Catalog {
-        summary,
-        tools,
-        digest,
-    })
-}
-
-fn summarize_handle_usage(
-    handle_kind: HandleKind,
-    tool_decls: &[ToolDecl],
-) -> (Vec<Mode>, Vec<EffectKind>) {
-    let mut modes = BTreeSet::new();
-    let mut effects = BTreeSet::new();
-
-    for decl in tool_decls {
-        let param_accepts = |idx: usize| -> bool {
-            decl.params.get(idx).is_some_and(|p| match p.ty {
-                WitType::Handle { kind, borrow: true } => kind.accepts(handle_kind),
-                _ => false,
-            })
-        };
-
-        for item in &decl.templates.coeffects {
-            if let CoEffectItem::Uses(idx, Some(mode)) = *item
-                && param_accepts(idx)
-            {
-                let proto_mode = match mode {
-                    lancet_tool_decl::Mode::Read => Mode::Read,
-                    lancet_tool_decl::Mode::ReadWrite => Mode::ReadWrite,
-                };
-                modes.insert(proto_mode);
-            }
-        }
-
-        for item in &decl.templates.effects {
-            if let EffectItem::Effect(idx, kind) = *item
-                && param_accepts(idx)
-            {
-                let proto_kind = match kind {
-                    lancet_tool_decl::EffectKind::Write => EffectKind::Write,
-                    lancet_tool_decl::EffectKind::Exec => EffectKind::Exec,
-                    lancet_tool_decl::EffectKind::Emit => EffectKind::Emit,
-                };
-                effects.insert(proto_kind);
-            }
-        }
-    }
-
-    (modes.into_iter().collect(), effects.into_iter().collect())
+    let authorization = json!({"dir":config.dir,"env":config.env,"egress":config.egress});
+    let digest = catalog_digest(&ops, &records, &summary, &authorization);
+    let private_paths = vec![loaded.config_path.clone(), config.node.state_dir.clone()];
+    Catalog::new(digest, summary, private_paths, ops, records).context("构造节点目录失败")
 }
