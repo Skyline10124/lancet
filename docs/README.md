@@ -20,8 +20,8 @@
 
 ## 架构合同
 
-- [外部上下文节点协议](architecture/lancet-protocol.md)：连接与握手、五个操作、受理与结局、effect 与回执、调用记录与对账。
-- [`lancet-node`](architecture/lancet-node/README.md)：能力、组件与一次 `act` 的执行；子合同为节点配置与工作区、API 工具与工具基座、`act` 与 Starlark 编排、宿主资源。
+- [`lancet-node`](architecture/lancet-node/README.md) 提供 CXP 节点的配置、技能索引、操作分发、宿主资源与恢复规则。
+- LATTICE 维护 [CXP 协议](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md)、[网关](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/gateway.md)与[脚本进程](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/act.md)合同。
 
 ## 架构决策
 
@@ -32,7 +32,7 @@
 
 ## 参考资料
 
-- [领域术语](reference/glossary.md)：项目唯一术语表，保留英文名称、中文定义、易混淆称呼及合同章节入口。
+- [领域术语](reference/glossary.md)：节点术语、合同入口与 LATTICE 术语表。
 - [Agent 辅助资料](agents/)：任务系统、标签映射与领域文档读取资料。
 
 ADR 与合同的分工见[文档写作](governance/writing.md#文档放在哪里)。

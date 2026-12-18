@@ -1,11 +1,12 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 构建并预编译 `lancet-act` 解释器组件、产品 API 工具组件与测试用探针组件。
-
+//! 构建并预编译产品工具与测试探针。
+#[path = "src/decl.rs"]
+pub mod decl;
 #[path = "build/declaration.rs"]
 mod declaration;
-#[path = "src/act/engine.rs"]
+#[path = "src/engine.rs"]
 mod engine;
 #[path = "build/tool.rs"]
 mod tool;
@@ -14,7 +15,6 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct ToolArtifactSpec {
     package_name: &'static str,
@@ -83,56 +83,23 @@ fn main() {
         .parent()
         .and_then(Path::parent)
         .expect("无法定位工作区根目录");
-    let act_dir = workspace_root.join("crates/lancet-act");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("缺少 OUT_DIR"));
 
-    emit_rerun_if_changed(workspace_root, &manifest_dir, &act_dir);
-
-    let wasm_target_dir = out_dir.join("wasm-target");
-    let raw_component = tool::build_wasm_artifact(
-        workspace_root,
-        &wasm_target_dir,
-        "lancet-act",
-        "wasm32-wasip2",
-        "lancet_act.wasm",
-    );
-    let composed_component = compose_wasi_adapter(&act_dir, &out_dir, &raw_component);
-    let composed_bytes = fs::read(&composed_component)
-        .unwrap_or_else(|e| panic!("读取组合组件 {} 失败：{e}", composed_component.display()));
-    tool::precompile_to_cwasm(&out_dir, "act", &composed_bytes);
+    emit_rerun_if_changed(workspace_root, &manifest_dir);
 
     let mut all_decls = Vec::new();
     for spec in PRODUCT_TOOLS {
-        let decls = tool::build_and_precompile(
-            workspace_root,
-            &out_dir,
-            spec.package_name,
-            spec.lib_stem,
-            &workspace_root.join(spec.rel_dir),
-            spec.output_stem,
-        );
-        all_decls.extend(decls);
+        all_decls.extend(tool::build_and_precompile(workspace_root, &out_dir, spec));
     }
-
     declaration::check_tool_conflicts(&all_decls)
         .unwrap_or_else(|e| panic!("产品 API 工具声明冲突：{e:#}"));
-
-    write_product_tools_table(&out_dir, PRODUCT_TOOLS);
-
-    // 测试用探针组件不进入产品清单，仅输出 decl.json 与 cwasm 供测试读取。
-    tool::build_and_precompile(
-        workspace_root,
-        &out_dir,
-        TEST_PROBE.package_name,
-        TEST_PROBE.lib_stem,
-        &workspace_root.join(TEST_PROBE.rel_dir),
-        TEST_PROBE.output_stem,
-    );
+    write_product_tools_table(&out_dir);
+    tool::build_and_precompile(workspace_root, &out_dir, &TEST_PROBE);
 }
 
-fn write_product_tools_table(out_dir: &Path, specs: &[ToolArtifactSpec]) {
+fn write_product_tools_table(out_dir: &Path) {
     let mut code = String::from("[\n");
-    for spec in specs {
+    for spec in PRODUCT_TOOLS {
         let stem = spec.output_stem;
         let _ = writeln!(
             code,
@@ -145,19 +112,16 @@ fn write_product_tools_table(out_dir: &Path, specs: &[ToolArtifactSpec]) {
         .unwrap_or_else(|e| panic!("写入产品工具表 {} 失败：{e}", table_path.display()));
 }
 
-fn emit_rerun_if_changed(workspace_root: &Path, manifest_dir: &Path, act_dir: &Path) {
+fn emit_rerun_if_changed(workspace_root: &Path, manifest_dir: &Path) {
     for path in [
         workspace_root.join("Cargo.toml"),
         workspace_root.join("Cargo.lock"),
         workspace_root.join("tools/proc_common.rs"),
-        manifest_dir.join("src/act/engine.rs"),
+        manifest_dir.join("src/engine.rs"),
         manifest_dir.join("build/tool.rs"),
         manifest_dir.join("build/declaration.rs"),
         manifest_dir.join("wit/lancet-host"),
-        act_dir.join("Cargo.toml"),
-        act_dir.join("wasi-local.wat"),
-        act_dir.join("wit"),
-        act_dir.join("src"),
+        manifest_dir.join("src/decl.rs"),
     ] {
         println!("cargo::rerun-if-changed={}", path.display());
     }
@@ -167,40 +131,4 @@ fn emit_rerun_if_changed(workspace_root: &Path, manifest_dir: &Path, act_dir: &P
             println!("cargo::rerun-if-changed={}", dir.join(sub).display());
         }
     }
-}
-
-fn compose_wasi_adapter(act_dir: &Path, out_dir: &Path, raw_component: &Path) -> PathBuf {
-    let wat_path = act_dir.join("wasi-local.wat");
-    let adapter_wasm = out_dir.join("wasi-local.wasm");
-    let composed_wasm = out_dir.join("act-composed.wasm");
-
-    let parse_status = Command::new("wasm-tools")
-        .arg("parse")
-        .arg(&wat_path)
-        .arg("-o")
-        .arg(&adapter_wasm)
-        .status()
-        .unwrap_or_else(|e| panic!("无法运行 `wasm-tools parse`（请确认已安装 wasm-tools）：{e}"));
-    if !parse_status.success() {
-        panic!(
-            "`wasm-tools parse` 编译 {} 失败：{parse_status}",
-            wat_path.display()
-        );
-    }
-
-    let compose_status = Command::new("wasm-tools")
-        .args(["compose", "-d"])
-        .arg(&adapter_wasm)
-        .arg(raw_component)
-        .arg("-o")
-        .arg(&composed_wasm)
-        .status()
-        .unwrap_or_else(|e| {
-            panic!("无法运行 `wasm-tools compose`（请确认已安装 wasm-tools）：{e}")
-        });
-    if !compose_status.success() {
-        panic!("`wasm-tools compose` 组合失败：{compose_status}");
-    }
-
-    composed_wasm
 }

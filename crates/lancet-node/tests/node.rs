@@ -9,10 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use lancet_protocol::{
-    Capabilities, CatalogDigest, EffectKind, EnvironmentSummary, Frame, Mode, ProtocolVersion,
-    Request, Response, Seam, SeamDirection, SeamPolicy, ToolSpec, read_frame, write_frame,
-};
+use lattice_cxp::*;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lancet-node");
@@ -35,20 +33,9 @@ struct NodeProcess {
 }
 
 impl NodeProcess {
-    fn start(config_path: &Path, toml_content: &str, state_dir: &Path, home: &Path) -> Self {
-        Self::start_with_timeout(
-            config_path,
-            toml_content,
-            state_dir,
-            home,
-            Duration::from_secs(10),
-        )
-    }
-
     fn start_delegated(
         config_path: &Path,
         toml_content: &str,
-        state_dir: &Path,
         home: &Path,
         extra_envs: &[(&str, &str)],
     ) -> Self {
@@ -73,16 +60,14 @@ impl NodeProcess {
         let child = cmd
             .spawn()
             .expect("在 systemd-run 委派 scope 中启动 lancet-node 失败");
-        Self::wait_ready(child, state_dir.join("node.sock"), Duration::from_secs(15))
+        Self::wait_ready(
+            child,
+            home.join(".lattice/nodes/testnode.sock"),
+            Duration::from_secs(15),
+        )
     }
 
-    fn start_with_timeout(
-        config_path: &Path,
-        toml_content: &str,
-        state_dir: &Path,
-        home: &Path,
-        timeout: Duration,
-    ) -> Self {
+    fn start(config_path: &Path, toml_content: &str, home: &Path) -> Self {
         std::fs::write(config_path, toml_content).expect("写入测试配置文件失败");
         let child = Command::new(BIN)
             .arg(config_path)
@@ -91,7 +76,11 @@ impl NodeProcess {
             .stderr(Stdio::piped())
             .spawn()
             .expect("启动 lancet-node 子进程失败");
-        Self::wait_ready(child, state_dir.join("node.sock"), timeout)
+        Self::wait_ready(
+            child,
+            home.join(".lattice/nodes/testnode.sock"),
+            Duration::from_secs(10),
+        )
     }
 
     fn wait_ready(mut child: Child, sock_path: PathBuf, timeout: Duration) -> Self {
@@ -128,7 +117,14 @@ impl NodeProcess {
     }
 
     fn connect(&self) -> UnixStream {
-        UnixStream::connect(&self.sock_path).expect("连接节点套接字失败")
+        let stream = UnixStream::connect(&self.sock_path).expect("连接节点套接字失败");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(25)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(25)))
+            .unwrap();
+        stream
     }
 }
 
@@ -187,16 +183,15 @@ fn send_request(stream: &mut UnixStream, request_id: u64, message: Request) -> F
 struct HelloInfo {
     version: ProtocolVersion,
     node_id: String,
-    display_name: String,
     capabilities: Capabilities,
 }
 
-fn hello_v1(stream: &mut UnixStream, request_id: u64) -> HelloInfo {
+fn hello(stream: &mut UnixStream, request_id: u64) -> HelloInfo {
     let resp = send_request(
         stream,
         request_id,
         Request::Hello {
-            supported_versions: vec![ProtocolVersion::V1],
+            supported_versions: vec![CXP_VERSION],
         },
     );
     assert_eq!(resp.request_id, request_id);
@@ -204,31 +199,74 @@ fn hello_v1(stream: &mut UnixStream, request_id: u64) -> HelloInfo {
         Response::HelloOk {
             version,
             node_id,
-            display_name,
             capabilities,
         } => HelloInfo {
             version,
             node_id,
-            display_name,
             capabilities,
         },
         other => panic!("期望 HelloOk，实际为：{other:?}"),
     }
 }
 
-fn describe(
-    stream: &mut UnixStream,
-    request_id: u64,
-) -> (CatalogDigest, EnvironmentSummary, Vec<ToolSpec>) {
-    let resp = send_request(stream, request_id, Request::Describe);
-    assert_eq!(resp.request_id, request_id);
-    match resp.message {
-        Response::DescribeOk {
-            catalog_digest,
-            environment_summary,
-            tools,
-        } => (catalog_digest, environment_summary, tools),
-        other => panic!("期望 DescribeOk，实际为：{other:?}"),
+fn describe(stream: &mut UnixStream, id: u64) -> DescribeOk {
+    match send_request(stream, id, Request::Describe).message {
+        Response::DescribeOk(base) => base,
+        other => panic!("期望节点目录，收到 {other:?}"),
+    }
+}
+
+fn connect_ready(node: &NodeProcess) -> (UnixStream, CatalogDigest) {
+    let mut stream = node.connect();
+    let _ = hello(&mut stream, 1);
+    let digest = describe(&mut stream, 2).catalog_digest().clone();
+    (stream, digest)
+}
+
+fn id(name: &str) -> CallId {
+    CallId {
+        invocation_id: name.into(),
+        ordinal: 0,
+    }
+}
+
+fn request(
+    call_id: CallId,
+    digest: &CatalogDigest,
+    handle: &str,
+    method: &str,
+    arguments: Value,
+) -> Request {
+    Request::Execute {
+        call_id,
+        catalog_digest: digest.clone(),
+        handle: handle.into(),
+        method: method.into(),
+        arguments,
+        remaining_ms: 20_000,
+        output_limit: MAX_OUTPUT_LIMIT,
+    }
+}
+
+fn query_receipt(stream: &mut UnixStream, req_id: u64, inv_id: &str) -> ReceiptLookup {
+    match send_request(
+        stream,
+        req_id,
+        Request::Receipt {
+            call_id: id(inv_id),
+        },
+    )
+    .message
+    {
+        Response::ReceiptResult { lookup } => lookup,
+        other => panic!("期望回执，收到 {other:?}"),
+    }
+}
+
+fn run_exec(stream: &mut UnixStream, req_id: u64, req: Request) -> ExecuteOutcome {
+    match send_request(stream, req_id, req).message {
+        Response::ExecuteResult { outcome } => outcome,
+        other => panic!("期望执行结局，收到 {other:?}"),
     }
 }
 
@@ -257,7 +295,7 @@ fn hello_describe_matches_config() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "测试节点"
+name = "testnode"
 state_dir = {state_dir:?}
 receipt_retention_ms = 86400000
 
@@ -296,12 +334,12 @@ hosts = ["pypi.org"]
         docs_dir = docs_dir.to_str().unwrap(),
     );
 
-    let node = NodeProcess::start_delegated(&config_path, &toml_content, &state_dir, &home, &[]);
+    let node = NodeProcess::start_delegated(&config_path, &toml_content, &home, &[]);
     let mut stream = node.connect();
 
-    let hello = hello_v1(&mut stream, 11);
-    assert_eq!(hello.version, ProtocolVersion::V1);
-    assert_eq!(hello.display_name, "测试节点");
+    let hello = hello(&mut stream, 11);
+    assert_eq!(hello.version, CXP_VERSION);
+
     assert_eq!(
         hello.capabilities,
         Capabilities {
@@ -315,148 +353,45 @@ hosts = ["pypi.org"]
         hello.node_id
     );
 
-    let (_, environment_summary, tools) = describe(&mut stream, 22);
-    assert_eq!(tools.len(), 1, "tools 应恰为一个 act 工具");
-    let act_tool = &tools[0];
-    assert_eq!(act_tool.name, "act");
-    assert_eq!(
-        act_tool.input_schema,
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "script": { "type": "string" }
-            },
-            "required": ["script"],
-            "additionalProperties": false
-        }),
-        "act 的 input_schema 不符"
-    );
-    assert!(act_tool.effects.is_empty(), "act 的 effects 应为空");
-    assert!(act_tool.coeffects.is_empty(), "act 的 coeffects 应为空");
-    for expected in [
-        "sum",
-        "regex",
-        "match",
-        "findall",
-        "replace",
-        "text",
-        "TextView",
-        "grep",
-        "head",
-        "tail",
-        "splitlines",
-        "json",
-        "set",
-        "struct",
-        "map",
-        "filter",
-        "print",
-        "before: int = 0",
-        "after: int = 0",
-        "keepends: bool = False",
-    ] {
-        assert!(
-            act_tool.description.contains(expected),
-            "act.description 应包含 `{expected}`，实际为：\n{}",
-            act_tool.description
-        );
-    }
-    assert!(
-        !act_tool.description.contains("def len("),
-        "紧凑存根不应包含标准内置 `def len(`，实际为：\n{}",
-        act_tool.description
-    );
-    assert!(
-        act_tool
-            .description
-            .lines()
-            .any(|line| line == "    def head(self, n: int) -> TextView:"),
-        "TextView 方法应带 self 且签名匹配，实际为：\n{}",
-        act_tool.description
-    );
-    let set_block = act_tool
-        .description
-        .split("\n\n")
-        .find(|block| block.starts_with("class set:\n"))
-        .expect("存根应包含 `class set:` 块");
-    assert!(
-        set_block.contains("\n    def __init__(self"),
-        "`class set:` 内应包含带 self 的 `__init__`，实际为：\n{set_block}"
-    );
-    assert!(
-        !act_tool.description.contains("struct(..)"),
-        "存根不应包含非法返回类型 `struct(..)`，实际为：\n{}",
-        act_tool.description
-    );
-    assert!(
-        !act_tool
-            .description
-            .lines()
-            .any(|line| line.starts_with("def set(")),
-        "存根行首不应再单独出现 `def set(`，实际为：\n{}",
-        act_tool.description
-    );
-    for expected in [
-        "class Entry:",
-        "is_link: bool",
-        "class SearchHit:",
-        "line_no: int",
-        "class ProcOutput:",
-        "code: int",
-        "stdout: str",
-        "stderr: str",
-    ] {
-        assert!(
-            act_tool.description.contains(expected),
-            "act.description 应包含 `{expected}`，实际为：\n{}",
-            act_tool.description
-        );
-    }
-    let read_dir_block = act_tool
-        .description
-        .split("\n\n")
-        .find(|block| block.starts_with("class ReadDir:\n"))
-        .expect("存根应包含 `class ReadDir:` 块");
-    for method in ["def read(", "def list(", "def search("] {
-        assert!(
-            read_dir_block.contains(method),
-            "`class ReadDir:` 应包含 `{method}`，实际为：\n{read_dir_block}"
-        );
-    }
-    let write_dir_block = act_tool
-        .description
-        .split("\n\n")
-        .find(|block| block.starts_with("class WriteDir:\n"))
-        .expect("存根应包含 `class WriteDir:` 块");
-    for method in [
-        "def read(",
-        "def list(",
-        "def search(",
-        "def write(",
-        "def edit(",
-    ] {
-        assert!(
-            write_dir_block.contains(method),
-            "`class WriteDir:` 应包含 `{method}`，实际为：\n{write_dir_block}"
-        );
-    }
-    let exec_env_block = act_tool
-        .description
-        .split("\n\n")
-        .find(|block| block.starts_with("class ExecEnv:\n"))
-        .expect("存根应包含 `class ExecEnv:` 块");
-    assert!(
-        exec_env_block.contains("def run("),
-        "`class ExecEnv:` 应包含 `def run(`，实际为：\n{exec_env_block}"
-    );
-    assert!(
-        exec_env_block.lines().any(|line| {
-            line == "    def pipe(self, stages: list[list[str]], cwd: str | None = None, check: bool | None = None) -> ProcOutput:"
-        }),
-        "`class ExecEnv:` 应包含完整的 `pipe` 存根签名，实际为：\n{exec_env_block}"
-    );
-
+    let base = describe(&mut stream, 22);
+    let environment_summary = base.environment_summary();
     let handles = environment_summary.handles();
+    assert_eq!(base.private_paths(), [config_path, state_dir]);
+    assert_eq!(
+        handles.iter().map(|h| h.path.as_ref()).collect::<Vec<_>>(),
+        [
+            Some(&app_dir),
+            Some(&lib_dir),
+            Some(&docs_dir),
+            None,
+            None,
+            None
+        ]
+    );
+    assert!(base.records().iter().map(|r| r.name.as_str()).eq([
+        "Entry",
+        "SearchHit",
+        "ProcOutput"
+    ]));
+    for kind in ["ReadDir", "WriteDir"] {
+        let reads = base
+            .ops()
+            .iter()
+            .filter(|op| op.handle_kind == kind && op.effects.is_empty());
+        assert!(
+            reads
+                .map(|op| op.method.as_str())
+                .eq(["read", "list", "search"])
+        );
+    }
+    for op in base.ops().iter().filter(|op| !op.effects.is_empty()) {
+        let effect = match op.method.as_str() {
+            "run" | "pipe" => EffectKind::Exec,
+            "write" | "edit" => EffectKind::Write,
+            _ => panic!("意外效果 {op:?}"),
+        };
+        assert_eq!(op.effects, [effect]);
+    }
     let names: Vec<&str> = handles.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(names, ["app", "lib", "docs", "dev", "crates", "pypi"]);
 
@@ -572,7 +507,7 @@ fn restart_preserves_identity_and_catalog() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "重启节点"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -584,14 +519,14 @@ access = "write"
         app_dir = app_dir.to_str().unwrap(),
     );
 
-    let node_a = NodeProcess::start(&config_path, &toml_content, &state_dir, &home);
+    let node_a = NodeProcess::start(&config_path, &toml_content, &home);
     let mut stream_a = node_a.connect();
-    let hello_a = hello_v1(&mut stream_a, 1);
+    let hello_a = hello(&mut stream_a, 1);
     assert_eq!(
         hello_a.capabilities.receipt_retention_ms, 2_592_000_000,
         "默认回执保留期应为 30 天"
     );
-    let (digest_a, _, _) = describe(&mut stream_a, 2);
+    let digest_a = describe(&mut stream_a, 2).catalog_digest().clone();
     drop(stream_a);
 
     // 节点 A 运行期间启动节点 B，应因状态目录独占锁失败退出。
@@ -601,17 +536,29 @@ access = "write"
         "节点 B 标准错误应说明状态目录被占用，实际为：\n{stderr_b}"
     );
 
-    // 杀掉并回收 A，此时 state_dir 内留有 A 的 node.sock。
-    drop(node_a);
-    assert!(
-        state_dir.join("node.sock").exists(),
-        "杀掉 A 后应保留残留的 node.sock 供 C 清理"
+    let lock = home.join(".lattice/nodes/testnode.lock");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    for dir in [".lattice", ".lattice/nodes"] {
+        assert_eq!(
+            home.join(dir).metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let other = toml_content.replace(
+        state_dir.to_str().unwrap(),
+        root.path().join("other").to_str().unwrap(),
     );
+    let error = run_expect_failure(&root.path().join("second.toml"), &other, &home);
+    assert!(error.contains("testnode.lock"), "{error}");
+    assert_eq!(hello(&mut node_a.connect(), 1).node_id, hello_a.node_id);
+    drop(node_a);
+    assert!(lock.with_extension("sock").exists());
 
-    let node_c = NodeProcess::start(&config_path, &toml_content, &state_dir, &home);
+    let node_c = NodeProcess::start(&config_path, &toml_content, &home);
     let mut stream_c = node_c.connect();
-    let hello_c = hello_v1(&mut stream_c, 1);
-    let (digest_c, _, _) = describe(&mut stream_c, 2);
+    let hello_c = hello(&mut stream_c, 1);
+    let digest_c = describe(&mut stream_c, 2).catalog_digest().clone();
 
     assert_eq!(
         hello_c.node_id, hello_a.node_id,
@@ -643,7 +590,7 @@ fn digest_tracks_non_displayed_grants() {
         format!(
             r#"
 [node]
-display_name = "摘要节点"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -670,28 +617,31 @@ hosts = ["pypi.org"]
     };
 
     let config_path = root.path().join("node.toml");
-    let node_a =
-        NodeProcess::start_delegated(&config_path, &make_toml("crates"), &state_dir, &home, &[]);
+    let node_a = NodeProcess::start_delegated(&config_path, &make_toml("crates"), &home, &[]);
     let mut stream_a = node_a.connect();
-    let hello_a = hello_v1(&mut stream_a, 1);
-    let (digest_a, summary_a, tools_a) = describe(&mut stream_a, 2);
+    let hello_a = hello(&mut stream_a, 1);
+    let base_a = describe(&mut stream_a, 2);
     drop(stream_a);
     drop(node_a);
 
-    let node_b =
-        NodeProcess::start_delegated(&config_path, &make_toml("pypi"), &state_dir, &home, &[]);
+    let node_b = NodeProcess::start_delegated(&config_path, &make_toml("pypi"), &home, &[]);
     let mut stream_b = node_b.connect();
-    let hello_b = hello_v1(&mut stream_b, 1);
-    let (digest_b, summary_b, tools_b) = describe(&mut stream_b, 2);
+    let hello_b = hello(&mut stream_b, 1);
+    let base_b = describe(&mut stream_b, 2);
 
     assert_eq!(
         hello_a.node_id, hello_b.node_id,
         "同状态目录重启后 node_id 应相同"
     );
-    assert_eq!(summary_a, summary_b, "两者的 environment_summary 应一致");
-    assert_eq!(tools_a, tools_b, "两者的 tools 应一致");
+    assert_eq!(
+        base_a.environment_summary(),
+        base_b.environment_summary(),
+        "两者的 environment_summary 应一致"
+    );
+    assert_eq!(base_a.ops(), base_b.ops());
     assert_ne!(
-        digest_a, digest_b,
+        base_a.catalog_digest(),
+        base_b.catalog_digest(),
         "env.egress 变化未出现在环境简述中，但必须改变 catalog_digest"
     );
 }
@@ -720,7 +670,7 @@ fn startup_rejects_overlapping_dirs() {
         let toml_content = format!(
             r#"
 [node]
-display_name = "重叠测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -752,7 +702,7 @@ access = "write"
     let toml_ok = format!(
         r#"
 [node]
-display_name = "前缀测试"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -769,9 +719,9 @@ access = "read"
         dir_a = dir_a.to_str().unwrap(),
         dir_ab = dir_ab.to_str().unwrap(),
     );
-    let node = NodeProcess::start(&cfg_ok, &toml_ok, &state_ok, &home);
+    let node = NodeProcess::start(&cfg_ok, &toml_ok, &home);
     let mut stream = node.connect();
-    let _ = hello_v1(&mut stream, 1);
+    let _ = hello(&mut stream, 1);
 }
 
 #[test]
@@ -788,7 +738,7 @@ fn startup_keeps_config_and_state_outside_dirs() {
         &format!(
             r#"
 [node]
-display_name = "位置校验"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -817,7 +767,7 @@ access = "write"
         &format!(
             r#"
 [node]
-display_name = "位置校验"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -854,7 +804,7 @@ access = "write"
         &format!(
             r#"
 [node]
-display_name = "状态目录自身可写"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -879,7 +829,7 @@ access = "write"
         &format!(
             r#"
 [node]
-display_name = "状态目录子目录可写"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -918,7 +868,7 @@ fn startup_allows_writable_dir_on_different_filesystem() {
     let toml_1 = format!(
         r#"
 [node]
-display_name = "跨文件系统可写"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -929,28 +879,26 @@ access = "write"
         state_dir = state_1.to_str().unwrap(),
         shm_dir = shm_dir.to_str().unwrap(),
     );
-    let node_1 = NodeProcess::start(&cfg_1, &toml_1, &state_1, &home);
+    let node_1 = NodeProcess::start(&cfg_1, &toml_1, &home);
     let mut s1 = node_1.connect();
-    let _ = hello_v1(&mut s1, 1);
-    let (digest_1, _, _) = describe(&mut s1, 2);
+    let _ = hello(&mut s1, 1);
+    let digest_1 = describe(&mut s1, 2).catalog_digest().clone();
     let write_resp = send_request(
         &mut s1,
         3,
-        Request::Execute {
-            invocation_id: "inv-cross-fs".to_owned(),
-            catalog_digest: digest_1,
-            tool: "act".to_owned(),
-            arguments: serde_json::json!({"script": "app.write(\"hi.txt\", \"ok\")"}),
-            remaining_ms: 5_000,
-            output_limit: 4096,
-            labels: BTreeMap::new(),
-        },
+        request(
+            id("cross"),
+            &digest_1,
+            "app",
+            "write",
+            json!({"path":"hi.txt","content":"ok"}),
+        ),
     );
     assert!(
         matches!(
             write_resp.message,
             Response::ExecuteResult {
-                outcome: lancet_protocol::ExecuteOutcome::Succeeded { .. }
+                outcome: lattice_cxp::ExecuteOutcome::Succeeded { .. }
             }
         ),
         "跨文件系统可写目录应能正常写入：{:?}",
@@ -961,13 +909,14 @@ access = "write"
         "ok"
     );
 
+    drop(node_1);
     // 情形 2：状态目录在 /dev/shm，可写目录在 /tmp。
     let state_2 = shm_root.path().join("state-2");
     let cfg_2 = xfs_root.path().join("cross-2.toml");
     let toml_2 = format!(
         r#"
 [node]
-display_name = "状态目录在 tmpfs"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -978,9 +927,9 @@ access = "write"
         state_dir = state_2.to_str().unwrap(),
         xfs_dir = xfs_dir.to_str().unwrap(),
     );
-    let node_2 = NodeProcess::start(&cfg_2, &toml_2, &state_2, &home);
+    let node_2 = NodeProcess::start(&cfg_2, &toml_2, &home);
     let mut s2 = node_2.connect();
-    let _ = hello_v1(&mut s2, 1);
+    let _ = hello(&mut s2, 1);
 }
 
 #[test]
@@ -992,13 +941,13 @@ fn connection_requires_hello() {
     let toml_content = format!(
         r#"
 [node]
-display_name = "握手测试"
+name = "testnode"
 state_dir = {state_dir:?}
 "#,
         state_dir = state_dir.to_str().unwrap(),
     );
 
-    let node = NodeProcess::start(&config_path, &toml_content, &state_dir, &home);
+    let node = NodeProcess::start(&config_path, &toml_content, &home);
 
     // 1. 未握手先发 describe：连接被关闭、无回复。
     let mut s1 = node.connect();
@@ -1013,35 +962,45 @@ state_dir = {state_dir:?}
     let r1: Option<Frame<Response>> = read_frame(&mut s1).expect("读取 s1 失败");
     assert!(r1.is_none(), "未握手先发 describe 应直接关闭连接且无回复");
 
-    // 2. hello 的版本列表不含 V1：连接被关闭、无回复。
-    let mut s2 = node.connect();
-    write_frame(
-        &mut s2,
-        &Frame {
-            request_id: 2,
-            message: Request::Hello {
-                supported_versions: vec![ProtocolVersion::new(7)],
-            },
-        },
-    )
-    .expect("发送 hello([7]) 失败");
-    let r2: Option<Frame<Response>> = read_frame(&mut s2).expect("读取 s2 失败");
-    assert!(r2.is_none(), "版本列表不含 V1 时应直接关闭连接且无回复");
-
-    // 3. 版本列表为 [9, 1]：选定版本 1。
-    let mut s3 = node.connect();
-    let hello_resp = send_request(
-        &mut s3,
-        3,
+    let mut unsupported = node.connect();
+    let response = send_request(
+        &mut unsupported,
+        1,
         Request::Hello {
-            supported_versions: vec![ProtocolVersion::new(9), ProtocolVersion::V1],
+            supported_versions: vec![ProtocolVersion(9)],
         },
     );
-    assert_eq!(hello_resp.request_id, 3);
-    match hello_resp.message {
-        Response::HelloOk { version, .. } => assert_eq!(version, ProtocolVersion::V1),
-        other => panic!("期望 HelloOk，实际为：{other:?}"),
-    }
+    assert_eq!(
+        response.message,
+        Response::HelloUnsupported {
+            supported_versions: vec![ProtocolVersion(2)]
+        }
+    );
+    assert!(
+        read_frame::<_, Response>(&mut unsupported)
+            .unwrap()
+            .is_none()
+    );
+    let mut connected = node.connect();
+    let msg = Request::Hello {
+        supported_versions: vec![ProtocolVersion(9), ProtocolVersion(2)],
+    };
+    assert!(matches!(
+        send_request(&mut connected, 1, msg.clone()).message,
+        Response::HelloOk {
+            version: ProtocolVersion(2),
+            ..
+        }
+    ));
+    write_frame(
+        &mut connected,
+        &Frame {
+            request_id: 2,
+            message: msg,
+        },
+    )
+    .unwrap();
+    assert!(read_frame::<_, Response>(&mut connected).unwrap().is_none());
 }
 
 #[test]
@@ -1058,7 +1017,7 @@ fn startup_rejects_unknown_references() {
         &format!(
             r#"
 [node]
-display_name = "引用校验"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -1088,7 +1047,7 @@ mounts = ["missing_dir"]
         &format!(
             r#"
 [node]
-display_name = "引用校验"
+name = "testnode"
 state_dir = {state_dir:?}
 
 [[dir]]
@@ -1118,13 +1077,16 @@ fn startup_rejects_invalid_handle_names() {
     let ro_dir = root.path().join("ro");
     std::fs::create_dir(&ro_dir).expect("创建 ro 失败");
 
+    let duplicate = format!(
+        "[node]\nname='testnode'\nstate_dir={:?}\n[[env]]\nname='same'\n[[egress]]\nname='same'\nhosts=[]",
+        root.path().join("state")
+    );
+    assert!(run_expect_failure(&root.path().join("bad.toml"), &duplicate, &home).contains("重复"));
     let invalid_cases = [
         ("dir_1abc", "dir", "1abc"),
         ("dir_spaces", "dir", " app "),
         ("env_keyword", "env", "for"),
-        ("env_builtin", "env", "len"),
-        ("egress_ext", "egress", "regex"),
-        ("egress_entry", "egress", "lancet_act_entry__"),
+        ("egress_bad", "egress", "a-b"),
     ];
 
     for (case_name, table, bad_name) in invalid_cases {
@@ -1140,7 +1102,7 @@ fn startup_rejects_invalid_handle_names() {
             _ => unreachable!(),
         };
         let toml_content = format!(
-            "[node]\ndisplay_name = \"句柄名校验\"\nstate_dir = {state_dir:?}\n\n{extra}",
+            "[node]\nname = \"testnode\"\nstate_dir = {state_dir:?}\n\n{extra}",
             state_dir = state_dir.to_str().unwrap(),
         );
         let stderr = run_expect_failure(&config_path, &toml_content, &home);
@@ -1157,3 +1119,122 @@ mod calls;
 mod exec_env;
 #[path = "node/writable.rs"]
 mod writable;
+
+struct Workspace {
+    root: TempDir,
+    home: PathBuf,
+    work: PathBuf,
+}
+impl Workspace {
+    fn new() -> Self {
+        let (root, home) = temp_env();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        Self { root, home, work }
+    }
+    fn start(&self, settings: &str, dir_settings: &str) -> NodeProcess {
+        let config = format!(
+            "[node]\nname='testnode'\nstate_dir={:?}\n{settings}\n[[dir]]\nname='work'\npath={:?}\naccess='write'\n{dir_settings}",
+            self.root.path().join("state"),
+            self.work
+        );
+        NodeProcess::start(&self.root.path().join("node.toml"), &config, &self.home)
+    }
+    fn skill(&self, folder: &str, text: &str) -> PathBuf {
+        let dir = self.work.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("SKILL.md");
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+}
+
+#[test]
+fn describes_live_skills_without_changing_digest() {
+    let ws = Workspace::new();
+    let node = ws.start("", "");
+    let (mut stream, digest) = connect_ready(&node);
+    ws.skill("root", "---\nname: root\ndescription: 根\n---");
+    let file = ws.skill(
+        ".agents/skills/-a--",
+        "\u{feff}---\r\nname: -a--\r\ndescription: >-\r\n  one\r\n  two\r\n---\r\n正文",
+    );
+    assert_eq!(
+        describe(&mut stream, 3).skills(),
+        [SkillEntry {
+            name: "-a--".into(),
+            description: "one two".into(),
+            handle: "work".into(),
+            path: ".agents/skills/-a--/SKILL.md".into()
+        }]
+    );
+    std::fs::write(&file, "---\nname: -a--\ndescription: 更新\n---").unwrap();
+    assert_eq!(describe(&mut stream, 4).skills()[0].description, "更新");
+    std::fs::remove_file(file).unwrap();
+    assert!(describe(&mut stream, 5).skills().is_empty());
+    drop(node);
+    let node = ws.start("", "skills=true");
+    let (mut stream, updated) = connect_ready(&node);
+    assert_eq!(digest, updated);
+    assert_eq!(describe(&mut stream, 3).skills()[0].path, "root/SKILL.md");
+}
+
+#[test]
+fn skips_bad_skills_with_diagnostics() {
+    let ws = Workspace::new();
+    let mut node = ws.start("", "skills=true");
+    let (mut stream, _) = connect_ready(&node);
+    std::fs::create_dir(ws.work.join("empty")).unwrap();
+    std::fs::create_dir_all(ws.work.join("bad-file/SKILL.md")).unwrap();
+    std::fs::create_dir(ws.work.join(".agents")).unwrap();
+    std::fs::write(ws.work.join(".agents/skills"), "x").unwrap();
+    let invalid = [
+        ("bad", "name: other\ndescription: x"),
+        ("missing", "name: missing"),
+        ("invalid", "name: ["),
+        ("Bad", "name: Bad\ndescription: x"),
+        ("blank", "name: blank\ndescription: '  '"),
+    ];
+    for (folder, header) in invalid {
+        ws.skill(folder, &format!("---\n{header}\n---"));
+    }
+    assert!(describe(&mut stream, 3).skills().is_empty());
+    let mut pipe = node.child.stderr.take().unwrap();
+    drop(node);
+    let mut log = String::new();
+    pipe.read_to_string(&mut log).unwrap();
+    for name in invalid.iter().map(|(name, _)| *name).chain(["bad-file"]) {
+        assert!(
+            log.contains(&format!("警告：跳过技能 {name}/SKILL.md")),
+            "{log}"
+        );
+    }
+    assert!(log.contains(".agents/skills"));
+    assert!(!log.contains("empty"));
+}
+
+#[test]
+fn sends_complete_oversized_skill_index() {
+    let ws = Workspace::new();
+    for i in 0..6 {
+        ws.skill(
+            &format!("s{i}"),
+            &format!("---\nname: s{i}\ndescription: {}\n---", "文".repeat(1024)),
+        );
+    }
+    let node = ws.start("", "skills=true");
+    let mut stream = node.connect();
+    hello(&mut stream, 1);
+    write_frame(
+        &mut stream,
+        &Frame {
+            request_id: 2,
+            message: Request::Describe,
+        },
+    )
+    .unwrap();
+    let frame = read_frame::<_, Value>(&mut stream).unwrap().unwrap();
+    let skills = &frame.message["skills"];
+    assert_eq!(skills.as_array().unwrap().len(), 6);
+    assert!(serde_json::to_vec(skills).unwrap().len() > 16_384);
+}

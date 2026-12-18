@@ -31,17 +31,17 @@ impl StateDir {
     }
 }
 
+pub fn create_private_dir(path: &Path) -> anyhow::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("无法创建目录 {}", path.display())),
+    }
+}
+
 /// 打开节点状态目录，不存在时以权限 `0o700` 创建。
 pub fn open(state_dir: &Path) -> anyhow::Result<StateDir> {
-    match DirBuilder::new().mode(0o700).create(state_dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("无法创建节点状态目录：{}", state_dir.display()));
-        }
-    }
-
+    create_private_dir(state_dir)?;
     let dir_file = File::from(
         rustix::fs::open(
             state_dir,

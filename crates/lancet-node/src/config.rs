@@ -44,7 +44,7 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    pub display_name: String,
+    pub name: lattice_cxp::NodeName,
     pub state_dir: PathBuf,
     #[serde(default = "default_receipt_retention_ms")]
     pub receipt_retention_ms: u64,
@@ -65,6 +65,8 @@ pub struct DirConfig {
     pub name: String,
     pub path: PathBuf,
     pub access: DirAccess,
+    #[serde(default, skip_serializing)]
+    pub skills: bool,
 }
 
 /// `[[env]]` 配置条目。
@@ -102,6 +104,22 @@ pub fn load(raw_config_path: &Path) -> anyhow::Result<LoadedConfig> {
         .with_context(|| format!("无法读取配置文件：{}", config_path.display()))?;
     let mut config: Config = toml::from_str(&text)
         .with_context(|| format!("配置文件 TOML 解析失败：{}", config_path.display()))?;
+
+    let entries = config
+        .dir
+        .iter()
+        .map(|d| ("dir", d.name.as_str()))
+        .chain(config.env.iter().map(|e| ("env", e.name.as_str())))
+        .chain(config.egress.iter().map(|e| ("egress", e.name.as_str())));
+    let mut names = HashSet::new();
+    for (table, name) in entries {
+        if !lattice_cxp::is_starlark_identifier(name) {
+            anyhow::bail!("配置 [[{table}]] 中的句柄名 {name} 不是合法的 Starlark 标识符")
+        }
+        if !names.insert(name) {
+            anyhow::bail!("配置 [[{table}]] 中的句柄名 {name} 重复")
+        }
+    }
 
     config.node.state_dir = resolve_state_dir(&config.node.state_dir)?;
 

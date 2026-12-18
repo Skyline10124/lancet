@@ -4,7 +4,7 @@ status: active
 
 # 宿主资源
 
-原生能力只以宿主资源的形式进入 `lancet-node`，API 工具只经句柄使用它们。宿主资源是由节点实现的封闭集合：目录、执行环境与网络出口。它们的实现决定脚本与子进程能看到、写到、发到哪里。
+原生能力只以宿主资源的形式进入 `lancet-node`，API 工具只经句柄使用它们。宿主资源是由节点实现的封闭集合：目录、执行环境与网络出口。它们的实现决定工具与子进程能看到、写到、发到哪里。
 
 ## 概念
 
@@ -102,9 +102,10 @@ status: active
 - 节点配置了 `[[env]]` 时，启动期要求取得全新的专用 cgroup v2 委派根 `D`（除节点自身外无其他进程，且不含任何已有子组）：创建 `D/node` 并将节点自身迁入，再向无内部进程的 `D/cgroup.subtree_control` 写入 `+memory`。
 - 每次 `proc.run` 或 `proc.pipe` 在 `D` 下创建独占叶组 `call-<唯一编号>`，写入固定的 `memory.max = 8589934592`（8 GiB）与 `memory.oom.group = 1`；在启动 `bwrap` 的 `pre_exec` 中向预先打开的叶组 `cgroup.procs` 写 `0`，使 `bwrap` 在首次 fork 前即位于该叶组中。
 - 宿主在执行线程中通过单次最多等待 10 ms 的 `poll` 循环并行排空 stdout 与 stderr（每路每轮最多读 64 KiB 即回到 `poll`）、观察状态 fd 与 `bwrap` 退出，并检查取消标志与截止时间。
+- 标准输出与标准错误合计最多捕获 `lattice_cxp::MAX_OUTPUT_LIMIT` 字节，超过后继续排空并保留有界尾部，按[失败与中断](tools.md#失败与中断)结算。
 - 节点活着时，正常结束、取消、断连、截止与异常收尾都在统一的结算时限（截止时间加 5 秒结算宽限）内完成：向叶组 `cgroup.kill` 写 `1`、回收 `bwrap`、将状态管道读到 EOF、等待 `cgroup.events` 出现 `populated 0`、读取 `memory.events.local` 判断是否 OOM，然后删除叶组再结算。
 - 节点被 `SIGKILL` 强制终止时，`--die-with-parent` 与控制管道 EOF 使沙箱 PID 1 退出，内核立即终止命名空间内的全部进程。
-- 触发 cgroup OOM 时返回 `Failed(ScriptOrToolError)`，诊断写明沙箱内存上限；节点自身的挂载、垫片、cgroup 或回收故障结算为 `Failed(InternalError)`。
+- 触发 cgroup OOM 时返回 `Failed(ToolError)`，诊断写明沙箱内存上限；节点自身的挂载、垫片、cgroup 或回收故障结算为 `Failed(InternalError)`。
 
 ### 网络隔离
 
@@ -148,7 +149,7 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | 每次 `proc.*` 结束后，执行环境内没有存活的进程 | 每次 `proc.*` | 每次新建沙箱与 cgroup 叶组，结束、取消、断连或超时写 `cgroup.kill` 并等 `populated 0`；节点异常退出时 `--die-with-parent` 与控制管道 EOF 触发 PID 1 退出 | [ADR 0002 第 4 节](../../adr/0002-lancet-node-api-tools-and-act.md#4-边界由宿主资源承担)、[ADR 0003](../../adr/0003-direct-workspace-and-per-call-sandbox.md)；`crates/lancet-node/tests/node/exec_env.rs` |
 | 子进程只能经出口代理出网，每次外发都记入回执 | 持有网络出口的执行环境 | 隔离网络命名空间只有 `lo`；代理放行时记录 | ADR 0002 第 4 节；已核实 `SCM_RIGHTS` 跨命名空间传递监听 fd |
-| 只读目录句柄读不到工作目录以外的内容 | 每个只读目录句柄 | 每个分量都从根目录的 fd 以 `RESOLVE_BENEATH` 与 `RESOLVE_NO_SYMLINKS` 打开；符号链接由节点解析，`..` 不越过根，绝对路径的链接报越界 | `crates/lancet-node/tests/node/calls.rs::symlinks_follow_only_within_dir` |
+| 只读目录句柄读不到工作目录以外的内容 | 每个只读目录句柄 | 每个分量都从根目录的 fd 以 `RESOLVE_BENEATH` 与 `RESOLVE_NO_SYMLINKS` 打开；符号链接由节点解析，`..` 不越过根，绝对路径的链接报越界 | `crates/lancet-node/tests/node/calls.rs::read_tools_respect_directory_and_encoding_boundaries` |
 
 ## 范围之外
 
@@ -158,7 +159,7 @@ sequenceDiagram
 | 按命令白名单限制可运行的程序 | 不提供 |
 | TLS 中间人解包 | 不做，见上文的残余风险 |
 | 审批 | 推后，见 [`lancet-node` 尚未承接](README.md#尚未承接) |
-| `act` 交回的 `content` 离开节点后的去向 | 调用方 |
+| 操作交回的 `content` 离开节点后的去向 | 调用方 |
 
 ## 尚未承接
 

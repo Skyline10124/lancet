@@ -5,11 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::decl::{HandleKind, ToolDecl, wit_to_ident, wit_to_type_name};
 use anyhow::{Context as _, Result, anyhow, bail};
-use lancet_tool_decl::{
-    CoEffectItem, EffectItem, EffectKind, FieldDecl, HandleKind, Mode, ParamDecl, RecordDecl,
-    ReturnType, Templates, ToolDecl, WitType, script_tool_name,
-};
+use lattice_cxp::{FieldDecl, ParamDecl, RecordDecl, ReturnType, Ty};
 use wasmparser::{Encoding, Parser, Payload};
 use wit_component::{DecodedWasm, Output as _, WitPrinter};
 use wit_parser::{
@@ -38,9 +36,7 @@ pub fn load_tool_declarations(
         }
     };
 
-    verify_host_imports(component_name, component_bytes)?;
-
-    let (doc_resolve, doc_pkg) = match wit_component::decode(wit_section)
+    let (mut doc_resolve, doc_pkg) = match wit_component::decode(wit_section)
         .with_context(|| format!("解码工具组件 `{component_name}` 的 `{WIT_SECTION}` 段失败"))?
     {
         DecodedWasm::WitPackage(resolve, pkg) => (resolve, pkg),
@@ -49,6 +45,7 @@ pub fn load_tool_declarations(
         }
     };
 
+    verify_host_imports(component_name, component_bytes, &mut doc_resolve)?;
     let exported_ifaces = verify_documented_exports(
         component_name,
         component_bytes,
@@ -67,49 +64,35 @@ pub fn load_tool_declarations(
 
 /// 校验工具集合跨组件不发生绑定方法重名或同名记录定义不一致。
 pub fn check_tool_conflicts(tools: &[ToolDecl]) -> Result<()> {
-    // 1. 方法不重名：对每种 HandleKind，接收者种类 accepts(kind) 的工具按 method_name 不重复。
     for kind in HandleKind::ALL {
-        let mut seen_methods: BTreeMap<String, &ToolDecl> = BTreeMap::new();
-        for tool in tools {
-            let Some((_, recv_kind)) = tool.receiver() else {
-                continue;
-            };
-            if !recv_kind.accepts(kind) {
-                continue;
-            }
-            let method = tool.method_name();
-            if let Some(prev) = seen_methods.get(&method) {
+        let mut methods = BTreeMap::new();
+        for tool in tools.iter().filter(|t| t.handle_kind.accepts(kind)) {
+            if let Some(prev) = methods.insert(&tool.method, &tool.wit_interface) {
                 bail!(
-                    "句柄类型 `{}` 上的方法 `{}` 重名：工具 `{}` 与 `{}` 冲突",
-                    kind.stub_name(),
-                    method,
-                    prev.wit_export(),
-                    tool.wit_export()
+                    "句柄类型 {} 的方法 {} 重名：{} 与 {}",
+                    kind.class_name(),
+                    tool.method,
+                    prev,
+                    tool.wit_interface
                 );
             }
-            seen_methods.insert(method, tool);
         }
     }
-
-    // 2. 同名记录一致：名称相同的记录在全部工具中定义一致。
-    let mut seen_records: BTreeMap<&str, (&RecordDecl, &ToolDecl)> = BTreeMap::new();
+    let mut records = BTreeMap::new();
     for tool in tools {
         for record in &tool.records {
-            if let Some((prev_rec, prev_tool)) = seen_records.get(record.name.as_str()) {
-                if *prev_rec != record {
-                    bail!(
-                        "记录 `{}` 在工具 `{}` 与 `{}` 中的定义不一致",
-                        record.name,
-                        prev_tool.wit_export(),
-                        tool.wit_export()
-                    );
-                }
-            } else {
-                seen_records.insert(record.name.as_str(), (record, tool));
+            if let Some((prev, iface)) = records.insert(&record.name, (record, &tool.wit_interface))
+                && prev != record
+            {
+                bail!(
+                    "记录 {} 在 {} 与 {} 中定义不一致",
+                    record.name,
+                    iface,
+                    tool.wit_interface
+                );
             }
         }
     }
-
     Ok(())
 }
 
@@ -161,7 +144,11 @@ fn inspect_top_level_component<'a>(
         .ok_or_else(|| anyhow!("工具组件 `{component_name}` 缺少顶层 `{WIT_SECTION}` 自定义段"))
 }
 
-fn verify_host_imports(component_name: &str, component_bytes: &[u8]) -> Result<()> {
+fn verify_host_imports(
+    component_name: &str,
+    component_bytes: &[u8],
+    docs: &mut Resolve,
+) -> Result<()> {
     let mut host_resolve = Resolve::default();
     let host_pkg = host_resolve
         .push_str("host.wit", HOST_WIT)
@@ -173,6 +160,28 @@ fn verify_host_imports(component_name: &str, component_bytes: &[u8]) -> Result<(
     wit_component::targets(&host_resolve, host_world, component_bytes)
         .with_context(|| format!("工具组件 `{component_name}` 导入的宿主接口与当前宿主不兼容"))?;
 
+    // 二进制 WIT 包只编码本包注释，导入记录的说明来自已核对的宿主接口。
+    let host = &host_resolve.interfaces[host_resolve.packages[host_pkg].interfaces["handles"]];
+    for (iface_id, iface) in &docs.interfaces {
+        if docs.id_of(iface_id).as_deref() != Some(HOST_HANDLES_INTERFACE) {
+            continue;
+        }
+        for (name, id) in &iface.types {
+            let Some(source) = host.types.get(name) else {
+                continue;
+            };
+            let src = &host_resolve.types[*source];
+            let dest = &mut docs.types[*id];
+            if let (TypeDefKind::Record(from), TypeDefKind::Record(to)) =
+                (&src.kind, &mut dest.kind)
+            {
+                dest.docs.clone_from(&src.docs);
+                for (field, original) in to.fields.iter_mut().zip(&from.fields) {
+                    field.docs.clone_from(&original.docs);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -303,44 +312,56 @@ fn extract_interface_decls(
             bail!("工具接口 `{iface_fqn}` 不允许直接导出资源方法 `{func_name}`");
         }
 
-        let script_name = script_tool_name(iface_fqn, func_name);
+        let name = format!("{iface_fqn}.{func_name}");
         let mut records = Vec::new();
         let mut seen_records = BTreeSet::new();
-        let mut params = Vec::with_capacity(func.params.len());
-        for param in &func.params {
-            let member = format!("工具 `{script_name}` 的参数 `{}`", param.name);
-            let mapped = map_wit_type(
-                resolve,
-                &param.ty,
-                &member,
-                true,
-                false,
-                &mut records,
-                &mut seen_records,
-            )?;
+        let mut params = Vec::new();
+        let mut handle = None;
+        for (i, param) in func.params.iter().enumerate() {
+            let member = format!("工具 {name} 的参数 {}", param.name);
+            if let Type::Id(id) = resolve_type(resolve, param.ty)
+                && let TypeDefKind::Handle(h) = &resolve.types[id].kind
+            {
+                let Handle::Borrow(resource) = h else {
+                    bail!("{member} 必须为 borrow 句柄")
+                };
+                if handle.is_some() {
+                    bail!("工具 {name} 有多个句柄参数，只允许一个 borrow 句柄")
+                }
+                handle = Some((resolve_host_handle_kind(resolve, *resource, &member)?, i));
+                continue;
+            }
+            let ty = map_wit_type(resolve, &param.ty, &member, &mut records, &mut seen_records)?;
+            if !matches!(ty, Ty::Option(_))
+                && matches!(
+                    params.last(),
+                    Some(ParamDecl {
+                        ty: Ty::Option(_),
+                        ..
+                    })
+                )
+            {
+                bail!("{member} 必填，可选参数必须连续位于末尾")
+            }
             params.push(ParamDecl {
-                name: param.name.clone(),
-                ty: mapped,
+                name: wit_to_ident(&param.name),
+                ty,
             });
         }
-
-        let result = map_return_type(resolve, func, &script_name, &mut records, &mut seen_records)?;
-        let templates = derive_templates(&params)?;
-
-        let decl = ToolDecl {
-            script_name,
+        let (handle_kind, handle_param_index) =
+            handle.ok_or_else(|| anyhow!("工具 {name} 缺少 borrow 句柄参数"))?;
+        let returns = map_return_type(resolve, func, &name, &mut records, &mut seen_records)?;
+        out.push(ToolDecl {
             wit_interface: iface_fqn.to_owned(),
             wit_function: func_name.clone(),
+            method: wit_to_ident(func_name),
             docs: normalize_docs(func.docs.contents.as_deref()),
+            handle_kind,
+            handle_param_index,
             params,
-            result,
+            returns,
             records,
-            templates,
-        };
-        if decl.receiver().is_none() {
-            bail!("工具 `{}` 缺少 `borrow` 句柄接收者参数", decl.script_name);
-        }
-        out.push(decl);
+        });
     }
     Ok(())
 }
@@ -348,30 +369,30 @@ fn extract_interface_decls(
 fn map_return_type(
     resolve: &Resolve,
     func: &Function,
-    script_name: &str,
+    name: &str,
     records: &mut Vec<RecordDecl>,
-    seen_records: &mut BTreeSet<String>,
+    seen_records: &mut BTreeSet<TypeId>,
 ) -> Result<ReturnType> {
     let Some(ret_ty) = &func.result else {
         return Ok(ReturnType::Unit);
     };
-    let member = format!("工具 `{script_name}` 的返回值");
+    let member = format!("工具 `{name}` 的返回值");
 
     if let Type::Id(id) = resolve_type(resolve, *ret_ty)
         && let TypeDefKind::Result(res) = &resolve.types[id].kind
     {
         if res.err.map(|t| resolve_type(resolve, t)) != Some(Type::String) {
-            bail!("工具函数 `{script_name}` 返回的 `result` 错误类型必须是 `string`");
+            bail!("工具函数 `{name}` 返回的 `result` 错误类型必须是 `string`");
         }
         let ok = res
             .ok
             .as_ref()
-            .map(|t| map_wit_type(resolve, t, &member, false, true, records, seen_records))
+            .map(|t| map_wit_type(resolve, t, &member, records, seen_records))
             .transpose()?;
         return Ok(ReturnType::Result { ok });
     }
 
-    let direct = map_wit_type(resolve, ret_ty, &member, false, true, records, seen_records)?;
+    let direct = map_wit_type(resolve, ret_ty, &member, records, seen_records)?;
     Ok(ReturnType::Direct(direct))
 }
 
@@ -379,14 +400,12 @@ fn map_wit_type(
     resolve: &Resolve,
     ty: &Type,
     member_desc: &str,
-    allow_handle: bool,
-    allow_record: bool,
     records: &mut Vec<RecordDecl>,
-    seen_records: &mut BTreeSet<String>,
-) -> Result<WitType> {
+    seen_records: &mut BTreeSet<TypeId>,
+) -> Result<Ty> {
     match resolve_type(resolve, *ty) {
-        Type::Bool => Ok(WitType::Bool),
-        Type::String => Ok(WitType::String),
+        Type::Bool => Ok(Ty::Bool),
+        Type::String => Ok(Ty::String),
         Type::U8
         | Type::U16
         | Type::U32
@@ -394,8 +413,8 @@ fn map_wit_type(
         | Type::S8
         | Type::S16
         | Type::S32
-        | Type::S64 => Ok(WitType::Int),
-        Type::F32 | Type::F64 => Ok(WitType::Float),
+        | Type::S64 => Ok(Ty::Int),
+        Type::F32 | Type::F64 => Ok(Ty::Float),
         Type::Char => bail!("{member_desc} 使用了暂不支持的 WIT `char` 类型"),
         Type::ErrorContext => {
             bail!("{member_desc} 使用了暂不支持的 WIT `error-context` 类型")
@@ -410,22 +429,18 @@ fn map_wit_type(
                     ) {
                         bail!("{member_desc} 不支持 `option` 直接嵌套 `option`");
                     }
-                    Ok(WitType::Option(Box::new(map_wit_type(
+                    Ok(Ty::Option(Box::new(map_wit_type(
                         resolve,
                         inner,
                         member_desc,
-                        false,
-                        allow_record,
                         records,
                         seen_records,
                     )?)))
                 }
-                TypeDefKind::List(inner) => Ok(WitType::List(Box::new(map_wit_type(
+                TypeDefKind::List(inner) => Ok(Ty::List(Box::new(map_wit_type(
                     resolve,
                     inner,
                     member_desc,
-                    false,
-                    allow_record,
                     records,
                     seen_records,
                 )?))),
@@ -434,48 +449,32 @@ fn map_wit_type(
                         .name
                         .clone()
                         .ok_or_else(|| anyhow!("{member_desc} 包含匿名 `record`"))?;
-                    if !allow_record {
-                        bail!("{member_desc} 不支持记录类型 `{rec_name}`");
-                    }
-                    if !seen_records.contains(&rec_name) {
+                    let rec_name = wit_to_type_name(&rec_name);
+                    if seen_records.insert(id) {
                         let mut fields = Vec::with_capacity(rec.fields.len());
                         for field in &rec.fields {
                             let field_ty = map_wit_type(
                                 resolve,
                                 &field.ty,
                                 &format!("记录 `{rec_name}` 的字段 `{}`", field.name),
-                                false,
-                                true,
                                 records,
                                 seen_records,
                             )?;
                             fields.push(FieldDecl {
-                                name: field.name.clone(),
+                                name: wit_to_ident(&field.name),
                                 ty: field_ty,
                                 docs: normalize_docs(field.docs.contents.as_deref()),
                             });
                         }
-                        if seen_records.insert(rec_name.clone()) {
-                            records.push(RecordDecl {
-                                name: rec_name.clone(),
-                                fields,
-                                docs: normalize_docs(type_def.docs.contents.as_deref()),
-                            });
-                        }
+                        records.push(RecordDecl {
+                            name: rec_name.clone(),
+                            fields,
+                            docs: normalize_docs(type_def.docs.contents.as_deref()),
+                        });
                     }
-                    Ok(WitType::Record(rec_name))
+                    Ok(Ty::Record(rec_name))
                 }
-                TypeDefKind::Handle(handle) => {
-                    if !allow_handle {
-                        bail!("{member_desc} 的句柄只能作为顶层参数出现");
-                    }
-                    let (res_id, borrow) = match handle {
-                        Handle::Own(id) => (*id, false),
-                        Handle::Borrow(id) => (*id, true),
-                    };
-                    let kind = resolve_host_handle_kind(resolve, res_id, member_desc)?;
-                    Ok(WitType::Handle { kind, borrow })
-                }
+                TypeDefKind::Handle(_) => bail!("{member_desc} 的句柄只能作为顶层参数出现"),
                 other => bail!("{member_desc} 使用了暂不支持的 WIT 类型 `{other:?}`"),
             }
         }
@@ -497,75 +496,32 @@ fn resolve_host_handle_kind(
     res_id: TypeId,
     context_name: &str,
 ) -> Result<HandleKind> {
-    let Type::Id(target_id) = resolve_type(resolve, Type::Id(res_id)) else {
-        bail!("工具 `{context_name}` 的句柄目标不是资源类型");
+    let target_def = match resolve_type(resolve, Type::Id(res_id)) {
+        Type::Id(id) if matches!(resolve.types[id].kind, TypeDefKind::Resource) => {
+            &resolve.types[id]
+        }
+        _ => bail!("{context_name} 的句柄目标不是资源类型"),
     };
-    let target_def = &resolve.types[target_id];
-    if !matches!(target_def.kind, TypeDefKind::Resource) {
-        bail!("工具 `{context_name}` 的句柄目标不是资源类型");
-    }
     let owner_fqn = match target_def.owner {
         wit_parser::TypeOwner::Interface(iface_id) => resolve.id_of(iface_id),
         _ => None,
     };
     if owner_fqn.as_deref() != Some(HOST_HANDLES_INTERFACE) {
         bail!(
-            "工具 `{context_name}` 引用了非 `{HOST_HANDLES_INTERFACE}` 的资源 `{}`",
+            "{context_name} 引用了非 `{HOST_HANDLES_INTERFACE}` 的资源 `{}`",
             target_def.name.as_deref().unwrap_or("<anon>")
         );
     }
     let res_name = target_def.name.as_deref().unwrap_or("");
-    HandleKind::from_resource(res_name)
-        .ok_or_else(|| anyhow!("工具 `{context_name}` 引用了未知宿主资源 `{res_name}`"))
-}
-
-fn derive_templates(params: &[ParamDecl]) -> Result<Templates> {
-    let mut templates = Templates::default();
-    for (idx, param) in params.iter().enumerate() {
-        let WitType::Handle { kind, borrow } = param.ty else {
-            continue;
-        };
-        if !borrow {
-            bail!("工具句柄参数 `{}` 必须为 `borrow<...>`", param.name);
-        }
-        match kind {
-            HandleKind::ReadDir => {
-                templates
-                    .coeffects
-                    .push(CoEffectItem::Uses(idx, Some(Mode::Read)));
-            }
-            HandleKind::WriteDir => {
-                templates
-                    .coeffects
-                    .push(CoEffectItem::Uses(idx, Some(Mode::ReadWrite)));
-                templates
-                    .effects
-                    .push(EffectItem::Effect(idx, EffectKind::Write));
-            }
-            HandleKind::ExecEnv => {
-                templates.coeffects.push(CoEffectItem::Uses(idx, None));
-                templates.coeffects.push(CoEffectItem::MountsOf(idx));
-                templates
-                    .effects
-                    .push(EffectItem::Effect(idx, EffectKind::Exec));
-                templates
-                    .effects
-                    .push(EffectItem::WriteWritableMountsOf(idx));
-                templates.effects.push(EffectItem::EmitViaEgressOf(idx));
-            }
-            HandleKind::Egress => {
-                templates.coeffects.push(CoEffectItem::Uses(idx, None));
-                templates
-                    .effects
-                    .push(EffectItem::Effect(idx, EffectKind::Emit));
-            }
-        }
+    match res_name {
+        "read-dir" => Ok(HandleKind::ReadDir),
+        "write-dir" => Ok(HandleKind::WriteDir),
+        "exec-env" => Ok(HandleKind::ExecEnv),
+        "egress" => Ok(HandleKind::Egress),
+        _ => bail!("{context_name} 引用了未知宿主资源 {res_name}"),
     }
-    Ok(templates)
 }
 
-fn normalize_docs(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+fn normalize_docs(text: Option<&str>) -> Option<String> {
+    text.filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }

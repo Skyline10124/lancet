@@ -7,7 +7,6 @@
 
 use wasmtime::{Config, WasmBacktraceDetails};
 
-/// 构造 `act` 解释器组件使用的 `wasmtime::Config`。
 pub fn engine_config() -> Config {
     let mut config = Config::new();
     config.wasm_component_model(true);
