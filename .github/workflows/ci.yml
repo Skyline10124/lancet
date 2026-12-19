@@ -1,0 +1,151 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_nightly:
+        description: "检查通过后更新 nightly 预发布（只在 main 上生效）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    # 固定镜像版本：nightly 发布的就是这里构建的 release 二进制，换新镜像会抬高 glibc 要求。
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # fetch-depth: 2 以获取 PR 合并提交的 base 父提交（HEAD^1）。
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 2
+      - name: Detect docs-only PR
+        id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          if grep -qv '\.md$' <<<"$changed"; then
+            echo code=true >> "$GITHUB_OUTPUT"
+          else
+            echo code=false >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: "1.96.0"
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - run: sh -n install.sh
+      - run: cargo xtask docs-check
+      - name: 准备沙箱、XFS FICLONE 与 systemd 用户委派环境
+        if: steps.changes.outputs.code != 'false'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap xfsprogs dbus-user-session
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          sudo truncate -s 4G /mnt/lancet-var-tmp.xfs
+          sudo mkfs.xfs -f -m reflink=1 /mnt/lancet-var-tmp.xfs
+          sudo mount -o loop /mnt/lancet-var-tmp.xfs /var/tmp
+          sudo chmod 1777 /var/tmp
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=yes\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
+          uid=$(id -u)
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl restart "user@${uid}.service"
+          echo "XDG_RUNTIME_DIR=/run/user/${uid}" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="/run/user/${uid}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+            systemd-run --user --scope -p Delegate=yes --quiet -- \
+              /bin/sh -c 'grep -qw memory "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cgroup.controllers"'
+      - run: cargo xtask ci
+        if: steps.changes.outputs.code != 'false'
+      - name: 构建 release 二进制并记录校验和
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p lancet-node --bins
+          (cd target/release && sha256sum lancet-node lancet-init) > target/release/NIGHTLY_BIN_SHA256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        with:
+          name: nightly-binaries-${{ github.sha }}
+          path: |
+            target/release/lancet-node
+            target/release/lancet-init
+            target/release/NIGHTLY_BIN_SHA256
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish-nightly:
+    needs: check
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # 只有这个 job 持有写权限；它不检出、不运行仓库代码。
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ASSET: lancet-nightly-x86_64-unknown-linux-gnu.tar.gz
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nightly-binaries-${{ github.sha }}
+          path: dist
+      - name: 核对校验和并打包
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict NIGHTLY_BIN_SHA256)
+          mkdir pkg
+          for name in lancet-node lancet-init; do
+            install -m 0755 "dist/$name" "pkg/$name"
+          done
+          tar -C pkg -czf "$ASSET" lancet-node lancet-init
+          (cd pkg && sha256sum lancet-node lancet-init) > SHA256SUMS
+          sha256sum "$ASSET" >> SHA256SUMS
+      - name: 更新 nightly 预发布
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish_nightly)
+        run: |
+          set -euo pipefail
+          if gh release view nightly >/dev/null 2>&1; then
+            current=$(gh api "repos/$GH_REPO/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)
+            assets=$(gh release view nightly --json assets --jq '[.assets[].name] | sort | join(" ")')
+            if [ "$current" = "$GITHUB_SHA" ] && [ "$assets" = "SHA256SUMS $ASSET" ]; then
+              echo "nightly 已是 $GITHUB_SHA 的完整发布，跳过"
+              exit 0
+            fi
+            gh release delete nightly --yes --cleanup-tag
+          fi
+          # Release 已不在但标签残留时，先删标签再重建。
+          if gh api "repos/$GH_REPO/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/$GH_REPO/git/refs/tags/nightly"
+          fi
+          short=${GITHUB_SHA:0:12}
+          day=$(date -u +%F)
+          {
+            echo "main@$short（$day UTC）的 nightly 构建，已通过 CI 检查。"
+            echo
+            echo "安装与升级见 [README 的「安装」](https://github.com/$GH_REPO#安装)。"
+          } > notes.md
+          gh release create nightly \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --latest=false \
+            --title "nightly $day ($short)" \
+            --notes-file notes.md \
+            "$ASSET" SHA256SUMS

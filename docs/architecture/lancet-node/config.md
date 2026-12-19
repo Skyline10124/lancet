@@ -44,7 +44,7 @@ status: active
 
 每次执行环境调用的 cgroup 内存上限固定为 8 GiB（`8589934592` 字节），不可配置。`hello_ok.capabilities` 中的 `settle_grace_ms` 由节点实现固定为 5000 毫秒，不可配置。
 
-未授予 `[[env]]` 时，节点可直接以 `lancet-node <配置文件路径>` 启动。配置授予了 `[[env]]` 时，节点需要独立的 cgroup v2 `memory` 控制器委派根，通过 `systemd-run` 启动：
+未授予 `[[env]]` 时，节点可直接以 `lancet-node <配置文件路径>` 启动。配置授予了 `[[env]]` 时，节点需要独立的 cgroup v2 `memory` 控制器委派根：可通过用户级服务单元设置 `Delegate=yes`（例如 [`install.sh`](../../../install.sh) 写入的 `lancet-node@.service`），也可在前台运行时通过 `systemd-run` 启动：
 
 ```sh
 systemd-run --user --scope -p Delegate=yes /绝对路径/lancet-node /绝对路径/node.toml

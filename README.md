@@ -10,16 +10,32 @@
 
 `lancet-node` 通过 [CXP v2](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md) 提供文件读取、搜索、写入、编辑、进程和管道操作。节点按工作目录与执行环境授权，报告可用技能，持久保存每次调用的回执。
 
+## 安装
+
+安装最新 nightly：
+
+```sh
+curl -fsSL https://lancet.s0m3.com/install.sh | sh
+```
+
+升级时重新执行同一命令。脚本将 `lancet-node` 与 `lancet-init` 安装到 `~/.local/bin`（可通过 `LANCET_INSTALL_DIR` 指定绝对路径），写入用户级服务模板 `~/.config/systemd/user/lancet-node@.service`，并自动重启已启用或运行中的 `lancet-node@*` 实例。
+
 ## 启动
 
-按[节点配置](docs/architecture/lancet-node/config.md)准备配置文件。只授予工作目录时，可在仓库根目录运行以下命令。
+按[节点配置](docs/architecture/lancet-node/config.md)准备 `~/.config/lancet/<节点名>.toml`，通过用户级服务启动节点（注销后保持运行可开启 `loginctl enable-linger`）：
+
+```sh
+systemctl --user enable --now lancet-node@<节点名>
+```
+
+开发调试时也可从源码构建并直接运行（授予执行环境时，按[启动校验](docs/architecture/lancet-node/config.md#启动校验)准备独立的 cgroup v2 委派根）：
 
 ```sh
 cargo build -p lancet-node
 target/debug/lancet-node /绝对路径/node.toml
 ```
 
-授予执行环境时，按[启动校验](docs/architecture/lancet-node/config.md#启动校验)准备独立的 cgroup v2 委派根。LATTICE 通过[节点名](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#节点名与连接)连接节点。
+LATTICE 通过[节点名](https://github.com/Skyline10124/lattice/blob/994b99e377adeb3ef18444701a0df98ca23d8267/docs/architecture/cxp/protocol.md#节点名与连接)连接节点。
 
 ## 环境要求与验证
 
