@@ -32,7 +32,21 @@ fn main() -> ExitCode {
 }
 
 fn run() -> anyhow::Result<()> {
-    let config_arg = parse_args()?;
+    let config_arg = match parse_args()? {
+        CliAction::Run(path) => path,
+        CliAction::Help => {
+            println!(
+                "LANCET CXP 节点服务\n\n\
+用法：lancet-node <配置文件路径>\n\n\
+选项：\n  -h, --help     显示帮助信息\n  -V, --version  显示版本信息"
+            );
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("lancet-node {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+    };
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -178,14 +192,26 @@ fn run() -> anyhow::Result<()> {
     server::serve(&home, &loaded.config.node.name, view)
 }
 
-fn parse_args() -> anyhow::Result<PathBuf> {
+enum CliAction {
+    Run(PathBuf),
+    Help,
+    Version,
+}
+
+fn parse_args() -> anyhow::Result<CliAction> {
     let mut args = std::env::args_os();
     let _program = args.next();
-    let Some(config_path) = args.next() else {
+    let Some(arg) = args.next() else {
         anyhow::bail!("用法：lancet-node <配置文件路径>");
     };
     if args.next().is_some() {
         anyhow::bail!("用法：lancet-node <配置文件路径>");
     }
-    Ok(PathBuf::from(config_path))
+    if arg == "-h" || arg == "--help" {
+        return Ok(CliAction::Help);
+    }
+    if arg == "-V" || arg == "--version" {
+        return Ok(CliAction::Version);
+    }
+    Ok(CliAction::Run(PathBuf::from(arg)))
 }
